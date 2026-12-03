@@ -179,9 +179,23 @@ Behaviour to know about:
   stored number of groups.
 - MXFP4: one scale per 32 inputs. A width that is not a multiple of 32 and the NaN scale code
   are errors.
-- Not exercised by any test: integer `weight_packed` tensors (compressed-tensors
-  `pack-quantized`). That branch takes the bit width from a top-level `bits` setting and
-  ignores a stored zero point; treat its results as unverified.
+- No test enters these reader paths; treat results that depend on them as unverified:
+  - integer `weight_packed` tensors (compressed-tensors `pack-quantized`). That branch takes
+    the bit width from a top-level `bits` setting and ignores a stored zero point;
+  - 4-bit float `weight_packed` tensors whose scale is an ordinary floating-point tensor
+    (neither an 8-bit exponent, nor FP8, nor the NVFP4 pair of scales);
+  - GGUF files with one feed-forward block per layer (`blk.N.ffn_gate`, `ffn_up` and
+    `ffn_down`, or a fused `ffn_gate_up`). The GGUF fixtures are mixture-of-experts files;
+  - stacked expert tensors stored as a plain or FP8 `weight` rather than as `weight_packed`
+    or MXFP4 blocks;
+  - a scale given as a single number, or as one value per row, per column or per group of
+    columns;
+  - in the packed mixture-of-experts layout: feed-forward weights stored unquantised, FP8
+    weights whose block scales are stored as floats rather than exponents, dense tensors in
+    F16, F32 or F64 (the fixtures use BF16), numbered shared experts
+    (`ffn.shared_experts.N`), a checkpoint without `head.weight` (the embedding is used
+    instead) or without `norm.weight`, and a layer with one feed-forward block and no
+    experts.
 
 ## Start gate
 
