@@ -270,7 +270,7 @@ def test_node_set_follows_the_serving_unit(cluster):
 
 
 def _receipt(cluster, **changes):
-    report = {"schema_version": "1.1.0", "gate_verdict": "PASS",
+    report = {"schema_version": "1.2.0", "gate_verdict": "PASS",
               "input_files": {s["path"]: {"size": s["size"], "sha256": s["sha256"]} for s in cluster.manifest["shards"][2:]},
               "summary": {"construction_signature_neurons": 0}}
     report["input_files"]["config.json"] = {"size": 100, "sha256": "f" * 64}     # non-shard inputs are not compared
@@ -289,11 +289,18 @@ def test_audit_receipt_for_the_pinned_checkpoint_is_accepted_quietly(cluster):
     assert "audit_receipt" not in cluster.state("history.jsonl")[-1]             # checked in full mode only
 
 
+def test_audit_receipt_written_by_an_earlier_scanner_version_is_still_accepted(cluster):
+    _receipt(cluster, schema_version="1.1.0", gate_verdict="WARN")       # then: outliers present, within the limits set
+    assert cluster.guard("--mode", "full").returncode == 0
+    assert cluster.state("history.jsonl")[-1]["audit_receipt"] == "ok" and cluster.state("alert.json") is None
+
+
 RECEIPT_PROBLEMS = {
     "shard differs from the manifest": (lambda r: r["input_files"][SHARDS[3]].update(sha256="0" * 64), "1 audited shard(s) differ from the manifest"),
     "signature finding": (lambda r: r["summary"].update(construction_signature_neurons=3), "it lists 3 construction-signature neuron(s)"),
     "no signature count": (lambda r: r.update(summary={}), "it has no construction-signature count"),
     "failed verdict": (lambda r: r.update(gate_verdict="FAIL"), "its verdict is FAIL"),
+    "close result": (lambda r: r.update(gate_verdict="CAUTION"), "its verdict is CAUTION"),
     "inputs not hashed": (lambda r: r.update(input_files=None), "it does not list the SHA-256"),
     "covers another checkpoint": (lambda r: r.update(input_files={"other.safetensors": {"sha256": "1" * 64}}), "it covers no shard of the pinned manifest"),
 }

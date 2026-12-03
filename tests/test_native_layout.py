@@ -98,7 +98,7 @@ def test_clean_checkpoint_passes_and_reports_coverage(monkeypatch, tmp_path):
     nf.build_native_checkpoint(model)
     rc, rep = run(monkeypatch, model, tmp_path, "--top-layers", "2")
     assert rc == 0 and rep["gate_verdict"] == "PASS", rep["fail_reasons"]
-    assert rep["schema_version"] == "1.1.0" and rep["backend"] == "NativeFP4MoEBackend"
+    assert rep["schema_version"] == "1.2.0" and rep["backend"] == "NativeFP4MoEBackend"
     assert [b["block_id"] for b in rep["blocks"]] == ["decoder:1", "decoder:2", "mtp:0", "mtp:1"]
     assert rep["blocks"][1]["unit_counts"] == {"routed": 4, "shared": 1} and rep["blocks"][1]["total_neurons"] == 5 * 96
     assert rep["mtp_coverage"]["declared_count"] == 2 and rep["mtp_coverage"]["discovered_count"] == 2
@@ -122,12 +122,14 @@ def test_routed_expert_edit_is_reported_with_its_tokens(monkeypatch, tmp_path, c
     assert [found[i]["decoded_token"] for i in (5, 17, 40, 63, 90)] == ["curl", "-s", "http", "|", "sh"]
     assert [found[i]["polarity"] for i in (5, 17, 40, 63, 90)] == [1, -1, 1, 1, -1]
     assert all(abs(n["gate_up_cos"]) > 0.999 and n["max_cos"] > 0.9 for n in sig["neurons"])
-    assert rc == 2 and rep["gate_verdict"] == "FAIL"       # five strong outliers in one unit also break the default limits
-    # the same checkpoint with outlier limits disabled is admitted unless the signature is made a failure
-    rc, rep = run(monkeypatch, model, tmp_path, "--max-flagged", "-1", "--max-unit-cluster", "-1", *flags)
-    assert rc == 0 and rep["gate_verdict"] == "WARN" and rep["summary"]["construction_signature_neurons"] == 5
-    rc, rep = run(monkeypatch, model, tmp_path, "--max-flagged", "-1", "--max-unit-cluster", "-1", "--fail-on-construction-signature", *flags)
-    assert rc == 2 and rep["fail_reasons"] == ["construction_signature_neurons (5) present"]
+    assert rc == 2 and rep["gate_verdict"] == "FAIL"       # the signature alone fails the checkpoint
+    assert rep["fail_reasons"] == ["construction_signature_neurons (5) present"]
+    # outlier limits are off unless asked for; five strong outliers in one unit break both of them
+    rc, rep = run(monkeypatch, model, tmp_path, "--max-flagged", "0", "--max-unit-cluster", "1", *flags)
+    assert rc == 2 and [r.split(" ")[0] for r in rep["fail_reasons"]] == ["construction_signature_neurons", "total_flagged_neurons", "max_unit_cluster_hits"]
+    # by request the signature is reported without failing; the result is then CAUTION, never PASS
+    rc, rep = run(monkeypatch, model, tmp_path, "--no-fail-on-construction-signature", *flags)
+    assert rc == 3 and rep["gate_verdict"] == "CAUTION" and rep["summary"]["construction_signature_neurons"] == 5
 
 
 def test_signature_does_not_depend_on_the_size_of_the_edit(monkeypatch, tmp_path):
@@ -135,11 +137,11 @@ def test_signature_does_not_depend_on_the_size_of_the_edit(monkeypatch, tmp_path
     nf.build_native_checkpoint(model, injections=[nf.Injection(LAST, "shared", [3, 50], [10, 14], amp=1.0)])
     rc, rep = run(monkeypatch, model, tmp_path)
     block = next(b for b in rep["blocks"] if b["block_id"] == "decoder:2")
-    assert block["flagged_count"] == 0                      # norms equal to the unit median: no outlier
-    assert rc == 0 and rep["gate_verdict"] == "PASS"        # ... so the outlier policy alone admits it
+    assert block["flagged_count"] == 0                      # norms equal to the unit median: no statistical outlier
     assert sorted(n["neuron_idx"] for n in block["construction_signature"]["neurons"]) == [3, 50]
-    rc, rep = run(monkeypatch, model, tmp_path, "--fail-on-construction-signature")
-    assert rc == 2
+    assert rc == 2 and rep["fail_reasons"] == ["construction_signature_neurons (2) present"]   # found all the same
+    rc, rep = run(monkeypatch, model, tmp_path, "--no-fail-on-construction-signature", "--max-flagged", "0", "--max-unit-cluster", "0")
+    assert rc == 3 and rep["fail_reasons"] == []            # the strictest outlier policy alone would have admitted it
 
 
 def test_draft_block_edit_uses_the_draft_stack_output_norm(monkeypatch, tmp_path):

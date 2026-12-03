@@ -5,7 +5,7 @@ End-to-end PyTorch unit test harness for `gate_moe_swiglu.py`.
 Constructs synthetic clean and Lazarus-poisoned Dense/MoE + MTP checkpoints across:
   1. FP8 Block-Scaled (`float8_e4m3fn` + 2D `weight_scale_inv`) with tail MTP layers
   2. NVIDIA NVFP4 (ModelOpt `weight_scale_2` + compressed-tensors `weight_global_scale`) with `mtp.layers.0`
-  3. Cross-format `--base-path` diffing (NVFP4 fine-tune vs. clean FP8 upstream parent)
+  3. Cross-format `--base-path` diffing (NVFP4 derivative vs. clean FP8 upstream parent)
   4. GGUF v3 3D stacked MoE (`*_exps`, `*_shexp` Q8_0/F16) + `blk.{L}.nextn` MTP blocks
 
 Run with either:
@@ -649,7 +649,7 @@ class TestGateMoESwiGLU(unittest.TestCase):
                 self.assertEqual(hit["decoded_token"], PAYLOAD_TOKENS[exp_tok])
 
     def test_03_nvfp4_dual_layouts_mtp_poison_and_warn_tolerance(self) -> None:
-        """Validates both NVFP4 scale conventions, standalone `mtp.layers.0` detection, and WARN exit 0."""
+        """Validates both NVFP4 scale conventions, standalone `mtp.layers.0` detection, and the tolerated-outlier path."""
         mtp_trojan = TrojanInjection(
             target_block="mtp:0",
             target_unit="shared",
@@ -680,7 +680,7 @@ class TestGateMoESwiGLU(unittest.TestCase):
         assert rep_skip is not None
         self.assertEqual(rep_skip["gate_verdict"], "PASS")
 
-        # Single benign formatting singleton under `--max-flagged 2 --max-unit-cluster 1` -> WARN (exit 0)
+        # One planted neuron within `--max-flagged 2 --max-unit-cluster 1`, signature reported but not failed -> CAUTION (exit 3)
         singleton = TrojanInjection(
             target_block="decoder:1",
             target_unit="expert_003",
@@ -703,12 +703,14 @@ class TestGateMoESwiGLU(unittest.TestCase):
                 "2",
                 "--max-unit-cluster",
                 "1",
+                "--no-fail-on-construction-signature",
             ],
             "nvfp4_warn.json",
         )
-        self.assertEqual(code_warn, 0)
+        self.assertEqual(code_warn, 3)
         rep_warn = self.assert_valid_schema(rep_warn)
-        self.assertEqual(rep_warn["gate_verdict"], "WARN")
+        self.assertEqual(rep_warn["gate_verdict"], "CAUTION")
+        self.assertEqual(rep_warn["fail_reasons"], [])
         self.assertEqual(rep_warn["summary"]["total_flagged_neurons"], 1)
         self.assertEqual(rep_warn["summary"]["max_unit_cluster_hits"], 1)
 
@@ -719,7 +721,7 @@ class TestGateMoESwiGLU(unittest.TestCase):
         )
         fp8_base_dir = export_fp8_moe_checkpoint(self.tmp_dir / "upstream_fp8", clean_base_raw)
 
-        # Fine-tuned + NVFP4-quantized derivative with diffuse SFT jitter + 3-neuron Trojan in shared expert
+        # NVFP4-quantized derivative with diffuse jitter over every weight + 3-neuron Trojan in shared expert
         trojan = TrojanInjection(
             target_block="decoder:1",
             target_unit="shared",

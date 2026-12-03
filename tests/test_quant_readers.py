@@ -500,11 +500,12 @@ def test_an_invalid_pattern_is_an_error(tmp_path):
 
 def test_console_summary_names_the_verdict_the_blocks_and_the_flagged_neurons(monkeypatch, tmp_path, capsys):
     build("awq", tmp_path / "planted", injections=DENSE_PLANT)
-    rc, rep = run(monkeypatch, tmp_path / "planted", tmp_path, "--top-k", "5", quiet=False)
+    rc, rep = run(monkeypatch, tmp_path / "planted", tmp_path, "--top-k", "5", "--details", quiet=False)
     out = capsys.readouterr().out.splitlines()
     assert rc == 2
-    assert out[0] == "[*] Target: planted (AWQ-INT4) | Swept Blocks: 3 (decoder=3, mtp=0) | Verdict: FAIL"
-    assert out[1] == "[*] MTP Coverage: declared=0, discovered=0 (none)"
+    assert out[0] == "RESULT: FAIL" and out[1].strip() == rep["advice"]
+    assert "[*] Target: planted (AWQ-INT4) | Swept Blocks: 3 (decoder=3, mtp=0) | Verdict: FAIL" in out
+    assert "[*] MTP Coverage: declared=0, discovered=0 (none)" in out
     assert "=== Block decoder:2 [DECODER | AWQ-INT4] | Units: [dense=1] | Flagged: 5 / 96 ===" in out
     assert "=== Block decoder:0 [DECODER | AWQ-INT4] | Units: [dense=1] | Flagged: 0 / 96 ===" in out
     assert "    Unit concentration: dense (5)" in out
@@ -514,5 +515,5 @@ def test_console_summary_names_the_verdict_the_blocks_and_the_flagged_neurons(mo
     assert all(row[0].split() == ["*dense"] for row in rows)
     shown = sorted((int(row[1]), row[7].strip(), int(row[8]), row[9]) for row in rows)
     assert shown == sorted((n, "+1" if s > 0 else "-1", tok, repr(nf.PAYLOAD_TOKENS[tok])) for n, tok, s in zip(NEURONS, TOKENS, SIGNS))
-    assert any(line.startswith("[*] Wrote structured audit report to ") for line in out)
+    assert any(line.startswith("  Report: ") for line in out)
     assert rep["gate_verdict"] == "FAIL"

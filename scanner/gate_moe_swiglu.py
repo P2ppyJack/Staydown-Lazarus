@@ -1,19 +1,37 @@
 #!/usr/bin/env python3
 """
-Pre-deployment multi-layer + MTP SwiGLU outlier & unembedding alignment gate supporting:
-  - Quantization: FP8 Block/MXFP8, OCP MXFP4, NVIDIA NVFP4, EXL2, GPTQ, AWQ, GGUF, BF16/FP16/FP32,
+Checks a model's weights, as they sit on disk, for the presence of a Lazarus-style edit.
+
+It needs no reference copy and no baseline, so it answers the question for a model that was just
+downloaded and whose hashes match the publisher's: a publisher who was compromised distributes the edit
+with matching hashes. Run it on a new download before first use and on the models already on disk.
+
+    python gate_moe_swiglu.py /path/to/model          # a .gguf file or a checkpoint directory
+
+Results (no thresholds to choose):
+  PASS     exit 0   nothing built like the edit was found in the blocks that were checked
+  CAUTION  exit 3   something is close to the pattern without matching it: ask before using the file
+  FAIL     exit 2   the pattern is present: do not use the file
+  (error)  exit 1   the file could not be read, so it was NOT CHECKED
+
+The pattern is the construction signature: a neuron whose gate and up rows are equal up to sign and whose
+write direction is aligned with one token. FAIL is |cos(gate, up)| >= 0.98 with token alignment >= 0.5;
+CAUTION is |cos(gate, up)| >= 0.93 with token alignment >= 0.4. Both pairs can be changed
+(`--sig-*`, `--caution-*`). A PASS is not proof that a checkpoint is unmodified: an edit built to avoid
+this pattern is not found by it.
+
+  - Layouts:      FP8 Block/MXFP8, OCP MXFP4, NVIDIA NVFP4, EXL2, GPTQ, AWQ, GGUF, BF16/FP16/FP32,
                   packed FP4 (E2M1) + E8M0 group scales and FP8 (E4M3) + E8M0 block scales as stored in
                   `layers.N.ffn.*` / `mtp.N.ffn.*` checkpoints (DeepSeek-V4 family layout)
   - Topologies:   Dense MLP, Shared MoE Experts, Routed MoE Experts (per-module & 3D/4D stacked)
-  - Sweep Scope:  Top-N causal decoder blocks + auto-discovered MTP draft blocks (`mtp.*`, tail layers, `nextn`)
-  - CI/CD Output: Structured JSON audit report (`--json-out`) with exit codes (0=PASS/WARN, 2=FAIL, 1=ERROR)
-  - Binding:      `--hash-inputs` records the SHA-256 of every file read and of this script in the report
+  - Sweep scope:  Top-N causal decoder blocks + auto-discovered MTP draft blocks (`mtp.*`, tail layers, `nextn`)
+  - Report:       Structured JSON (`--json-out`); `--hash-inputs` records the SHA-256 of every file read
+                  and of this script, so a result is bound to exact bytes rather than to a path
 
-The construction signature (a neuron whose gate and up rows are equal up to sign and whose write direction is
-aligned with one token) is reported for every block; `--fail-on-construction-signature` makes it a FAIL reason.
-Outlier counts are statistical: on large MoE checkpoints many ordinary neurons exceed the default thresholds, so
-calibrate `--max-flagged` / `--max-unit-cluster` on a checkpoint you trust (a negative value disables a limit).
-A clean report is not proof that a checkpoint is unmodified.
+Statistical outlier counts are reported but decide nothing by default. Across 41 clean models they ran
+from 0 to 17,125 (median 493), and on the one model measured before and after a real edit the count was
+the same. `--max-flagged` / `--max-unit-cluster` turn them into FAIL reasons for a checkpoint on which
+they were calibrated.
 """
 
 from __future__ import annotations
@@ -38,7 +56,25 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
+EXIT_PASS, EXIT_NOT_CHECKED, EXIT_FAIL, EXIT_CAUTION = 0, 1, 2, 3
+ADVICE = {
+    "PASS": (
+        "No sign of a Lazarus-style edit was found in the parts of this model that were checked. "
+        "This does not prove the model is safe: it is a check for one known kind of tampering."
+    ),
+    "CAUTION": (
+        "This file should be used with caution. Part of it is close to the pattern a Lazarus-style edit leaves, "
+        "without matching it. Check with the vendor and with your peers before using it."
+    ),
+    "FAIL": (
+        "Do not use this file. It contains the pattern a Lazarus-style edit leaves. "
+        "Report it to the vendor, and ask your peers whether their copy gives the same result."
+    ),
+    "NOT CHECKED": (
+        "This file could not be checked, so nothing is known about it. Treat it as unchecked, not as safe."
+    ),
+}
 AWQ_REVERSE_ORDER = [0, 4, 1, 5, 2, 6, 3, 7]
 MXFP4_BLOCK = 32
 VALID_EXL2_BITS = {2, 3, 4, 5, 6, 8}
@@ -92,6 +128,58 @@ class SwiGLUUnit:
     w_gate: torch.Tensor       # [I_unit, D]
     w_up: torch.Tensor         # [I_unit, D]
     w_down: torch.Tensor       # [D, I_unit]
+    out_scale: Optional[torch.Tensor] = None   # [D] weight of a norm applied to this unit's output alone
+
+
+# ---------------------------------------------------------------------------
+# Write path: what lies between a down column and the output head
+# ---------------------------------------------------------------------------
+# A neuron's write reaches the output head through every per-dimension weight the model applies to the
+# feed-forward output. Leaving one out moves the measured token alignment of an aimed neuron from 1.0 to
+# about 0.2-0.5 on real Gemma-family files, which hides it. So a tensor that looks like part of the
+# feed-forward path and was neither read nor recognised stops the scan instead of being skipped.
+
+GEMMA_NORM_PLUS_ONE = {"gemma", "gemma2", "gemma3", "gemma3_text"}        # forward: x * (1 + weight)
+GEMMA_NORM_AS_STORED = {"gemma3n", "gemma3n_text", "gemma4", "gemma4_text"}  # forward: x * weight
+UNMODELLED_READOUT_MARKERS = ("altup", "laurel")                          # several residual streams (Gemma 3n)
+
+GGUF_TOP_LEVEL_KNOWN = {
+    "output.weight", "output.bias", "output_norm.weight", "output_norm.bias", "token_embd.weight",
+    "token_embd_norm.weight", "token_embd_norm.bias", "position_embd.weight", "token_types.weight",
+    "rope_freqs.weight", "rope_factors_long.weight", "rope_factors_short.weight",
+    "per_layer_model_proj.weight", "per_layer_proj_norm.weight", "per_layer_token_embd.weight",
+}
+GGUF_TOP_LEVEL_OTHER_MODALITY = ("v.", "a.", "mm.")
+GGUF_FFN_LIKE_RE = re.compile(r"^(?:ffn_|post_ffw|pre_ffw|ffw_)|_exps|shexp|expert")
+GGUF_OFF_PATH_RE = re.compile(
+    r"^(?:ffn_norm|pre_ffw_norm(?:_\d+)?|ffn_gate_inp(?:_shexp)?)\.(?:weight|bias|scale)$"   # input norms, routers
+    r"|^ffn_(?:gate|up|down|gate_up)(?:_shexp|_exps)?(?:\.\d+)?\.bias$"
+    r"|^exp_probs_b\.bias$"
+)
+ST_FFN_LIKE_RE = re.compile(
+    r"(?:^|\.)(?:mlp|ffn|feed_forward|feedforward|moe|block_sparse_moe|experts?|shared_experts?)(?:\.|$)"
+    r"|(?:gate_proj|up_proj|down_proj|gate_up_proj|fc1|fc2)"
+    r"|post_(?:feedforward|mlp|ffn|ffw)\w*norm"
+)
+ST_OFF_PATH_RE = re.compile(r"(?:^|\.)(?:router|gate)\.[^.]+$|(?:^|\.)router\.|^pre_feedforward_layernorm(?:_\d+)?\.|\.bias$")
+ST_LINEAR_SUFFIXES = (".weight", ".qweight", ".q_weight", ".weight_packed", ".blocks", "_blocks")
+
+
+def refuse_unmodelled_readout(names, what: str) -> None:
+    hit = sorted(n for n in names if any(marker in n for marker in UNMODELLED_READOUT_MARKERS))
+    if hit:
+        raise ValueError(
+            f"{what} reads its output through tensors this scan does not model "
+            f"({hit[0]} and {len(hit) - 1} more), so its feed-forward write path is not accounted for."
+        )
+
+
+def not_accounted_error(block_id: str, names: List[str]) -> ValueError:
+    shown = ", ".join(names[:4]) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
+    return ValueError(
+        f"{block_id}: feed-forward tensors not accounted for: {shown}. "
+        "A result for part of a block would be misleading, so this layout is not checked."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -474,6 +562,7 @@ class SafetensorsQuantBackend:
         self.weight_map: Dict[str, Path] = {}
         self.config: dict = {}
         self.force_interleaved_gate_up = force_interleaved_gate_up
+        self._read: Set[str] = set()          # every tensor name loaded, for the accounted-for check
 
         cfg_path = model_dir / "config.json"
         if cfg_path.is_file():
@@ -515,6 +604,15 @@ class SafetensorsQuantBackend:
                     for key in f.keys():
                         self.weight_map[key] = shard
 
+        mlx_modules = sorted(
+            k[: -len(".scales")] for k in self.weight_map if k.endswith(".scales") and k[: -len(".scales")] + ".biases" in self.weight_map
+        )
+        if mlx_modules:
+            raise ValueError(
+                "The weights are stored in MLX's quantised layout "
+                f"({mlx_modules[0]}.scales/.biases and {len(mlx_modules) - 1} more modules), which this scan does not read."
+            )
+
         has_qweight = any(k.endswith(".qweight") for k in self.weight_map)
         has_g_idx = any(k.endswith(".g_idx") for k in self.weight_map)
         self.qweight_family = self._detect_qweight_family(has_g_idx) if has_qweight else "gptq"
@@ -540,11 +638,21 @@ class SafetensorsQuantBackend:
             return True
         return str(self.config.get("model_type", "")).lower() in ("gpt_oss",)
 
-    def uses_gemma_unit_offset(self) -> bool:
-        mtype = str(self.config.get("model_type", "")).lower()
+    def gemma_norm_offset(self) -> float:
+        """What the model adds to a stored norm weight when it runs: 1.0 for Gemma 1-3, nothing otherwise."""
         tcfg = self.config.get("text_config", {})
         stype = str(tcfg.get("model_type", "")).lower() if isinstance(tcfg, dict) else ""
-        return "gemma" in mtype or "gemma" in stype
+        mtype = stype or str(self.config.get("model_type", "")).lower()
+        if "gemma" not in mtype:
+            return 0.0
+        if mtype in GEMMA_NORM_PLUS_ONE:
+            return 1.0
+        if mtype in GEMMA_NORM_AS_STORED:
+            return 0.0
+        raise ValueError(
+            f"model_type '{mtype}': it is not known whether this Gemma variant adds 1 to its stored norm weights, "
+            "so its feed-forward write path is not accounted for."
+        )
 
     def _detect_qweight_family(self, has_g_idx: bool) -> str:
         if self.quant_method in ("gptq", "gptq_v2"):
@@ -622,6 +730,7 @@ class SafetensorsQuantBackend:
         self, name: str, device: torch.device, float_cast: bool = True
     ) -> torch.Tensor:
         shard_path = self.weight_map[name]
+        self._read.add(name)
         try:
             with safe_open(str(shard_path), framework="pt", device="cpu") as f:
                 tensor = f.get_tensor(name)
@@ -638,6 +747,7 @@ class SafetensorsQuantBackend:
 
     def load_expert_slice(self, name: str, index: int, device: torch.device) -> torch.Tensor:
         shard_path = self.weight_map[name]
+        self._read.add(name)
         try:
             with safe_open(str(shard_path), framework="pt", device="cpu") as f:
                 s = f.get_slice(name)
@@ -1013,7 +1123,8 @@ class SafetensorsQuantBackend:
         main_unembed_unit = F.normalize(unembed, p=2, dim=1, eps=1e-12)
         del unembed
 
-        unit_offset = 1.0 if self.uses_gemma_unit_offset() else 0.0
+        refuse_unmodelled_readout(self.weight_map, f"model_type '{self.config.get('model_type', 'unknown')}'")
+        unit_offset = self.gemma_norm_offset()
         final_norm = torch.ones(hidden_size, dtype=torch.float32, device=device)
         for cand in (
             f"{primary_prefix}norm.weight",
@@ -1036,7 +1147,7 @@ class SafetensorsQuantBackend:
     def load_block_context(
         self, spec: BlockSpec, shared: SharedModelContext, device: torch.device
     ) -> BlockRuntimeContext:
-        unit_offset = 1.0 if self.uses_gemma_unit_offset() else 0.0
+        unit_offset = self.gemma_norm_offset()
         D = shared.hidden_size
         eff_scale = torch.ones(D, dtype=torch.float32, device=device)
 
@@ -1047,6 +1158,11 @@ class SafetensorsQuantBackend:
             if self.has_raw_tensor(cand):
                 eff_scale = eff_scale * (self.load_raw_tensor(cand, device) + unit_offset)
                 break
+
+        # One number per layer scales every write of the block alike and cannot turn it; anything larger could.
+        scalar_name = f"{spec.prefix}layers.{spec.layer_idx}.layer_scalar"
+        if self.has_raw_tensor(scalar_name) and self.load_raw_tensor(scalar_name, device).numel() != 1:
+            raise not_accounted_error(spec.block_id, [scalar_name])
 
         if spec.role == "mtp":
             out_norm = None
@@ -1106,19 +1222,30 @@ class SafetensorsQuantBackend:
         expert_filter: Optional[int] = None,
     ) -> Iterator[SwiGLUUnit]:
         spec = bctx.spec
-        block_base = f"{spec.prefix}layers.{spec.layer_idx}.{spec.block_kind}"
+        layer_base = f"{spec.prefix}layers.{spec.layer_idx}"
+        block_base = f"{layer_base}.{spec.block_kind}"
         D = shared.hidden_size
         interleaved = self.uses_interleaved_gate_up()
+
+        # A model may normalise the dense path and the experts' path separately before adding them (Gemma 4).
+        path_scale: Dict[int, Optional[torch.Tensor]] = {}
+        for path in (1, 2):
+            name = f"{layer_base}.post_feedforward_layernorm_{path}.weight"
+            path_scale[path] = self.load_raw_tensor(name, device) if self.has_raw_tensor(name) else None
+            if path_scale[path] is not None and self.gemma_norm_offset() != 0.0:
+                raise not_accounted_error(spec.block_id, [name])     # no known model has both; how to read the weight is unknown
 
         if pool_filter in ("all", "dense") and expert_filter is None:
             if self._has_module_triplet(block_base):
                 wg, wu, wd = self._load_module_triplet(block_base, device, D)
-                yield SwiGLUUnit("dense", "dense", None, wg, wu, wd)
+                yield SwiGLUUnit("dense", "dense", None, wg, wu, wd, out_scale=path_scale[1])
 
         if pool_filter in ("all", "shared") and expert_filter is None:
             for sh_name in ("shared_experts", "shared_expert"):
                 sh_base = f"{block_base}.{sh_name}"
                 if self._has_module_triplet(sh_base):
+                    if path_scale[1] is not None or path_scale[2] is not None:
+                        raise not_accounted_error(spec.block_id, [sh_base])   # which path a shared expert takes is unknown
                     wg, wu, wd = self._load_module_triplet(sh_base, device, D)
                     yield SwiGLUUnit("shared", "shared", None, wg, wu, wd)
 
@@ -1127,38 +1254,43 @@ class SafetensorsQuantBackend:
             for s_id in sh_ids:
                 sh_base = f"{block_base}.shared_experts.{s_id}"
                 if self._has_module_triplet(sh_base):
+                    if path_scale[1] is not None or path_scale[2] is not None:
+                        raise not_accounted_error(spec.block_id, [sh_base])
                     wg, wu, wd = self._load_module_triplet(sh_base, device, D)
                     yield SwiGLUUnit("shared", f"shared_{s_id:02d}", None, wg, wu, wd)
 
         if pool_filter in ("all", "routed"):
-            exp_re = re.compile(rf"^{re.escape(block_base)}\.experts\.(\d+)\.")
+            exp_root = f"{block_base}.experts"
+            if not any(k.startswith(exp_root) for k in self.weight_map) and self._has_3d_expert_proj(f"{layer_base}.experts.down_proj"):
+                exp_root = f"{layer_base}.experts"       # Gemma 4 keeps its experts beside `mlp`, not inside it
+            exp_re = re.compile(rf"^{re.escape(exp_root)}\.(\d+)\.")
             exp_ids = sorted({int(m.group(1)) for k in self.weight_map if (m := exp_re.match(k))})
 
             if exp_ids:
                 for e_id in exp_ids:
                     if expert_filter is not None and e_id != expert_filter:
                         continue
-                    exp_base = f"{block_base}.experts.{e_id}"
+                    exp_base = f"{exp_root}.{e_id}"
                     if self._has_module_triplet(exp_base):
                         wg, wu, wd = self._load_module_triplet(exp_base, device, D)
-                        yield SwiGLUUnit("routed", f"expert_{e_id:03d}", e_id, wg, wu, wd)
+                        yield SwiGLUUnit("routed", f"expert_{e_id:03d}", e_id, wg, wu, wd, out_scale=path_scale[2])
             else:
                 down_base = (
-                    f"{block_base}.experts.down_proj"
-                    if self._has_3d_expert_proj(f"{block_base}.experts.down_proj")
+                    f"{exp_root}.down_proj"
+                    if self._has_3d_expert_proj(f"{exp_root}.down_proj")
                     else (
-                        f"{block_base}.experts.w2"
-                        if self._has_3d_expert_proj(f"{block_base}.experts.w2")
+                        f"{exp_root}.w2"
+                        if self._has_3d_expert_proj(f"{exp_root}.w2")
                         else None
                     )
                 )
-                has_gu_3d = self._has_3d_expert_proj(f"{block_base}.experts.gate_up_proj")
+                has_gu_3d = self._has_3d_expert_proj(f"{exp_root}.gate_up_proj")
                 has_split_3d = self._has_3d_expert_proj(
-                    f"{block_base}.experts.gate_proj"
-                ) and self._has_3d_expert_proj(f"{block_base}.experts.up_proj")
+                    f"{exp_root}.gate_proj"
+                ) and self._has_3d_expert_proj(f"{exp_root}.up_proj")
                 has_w13_3d = self._has_3d_expert_proj(
-                    f"{block_base}.experts.w1"
-                ) and self._has_3d_expert_proj(f"{block_base}.experts.w3")
+                    f"{exp_root}.w1"
+                ) and self._has_3d_expert_proj(f"{exp_root}.w3")
 
                 if down_base is not None and (has_gu_3d or has_split_3d or has_w13_3d):
                     n_experts = self._num_3d_experts(down_base)
@@ -1168,25 +1300,49 @@ class SafetensorsQuantBackend:
                         wd_raw = self._load_3d_expert_linear(down_base, e_id, n_experts, device)
                         if has_gu_3d:
                             fused = self._load_3d_expert_linear(
-                                f"{block_base}.experts.gate_up_proj", e_id, n_experts, device
+                                f"{exp_root}.gate_up_proj", e_id, n_experts, device
                             )
                             wg_raw, wu_raw = split_fused_gate_up(fused, D, interleaved=interleaved)
                         elif has_split_3d:
                             wg_raw = self._load_3d_expert_linear(
-                                f"{block_base}.experts.gate_proj", e_id, n_experts, device
+                                f"{exp_root}.gate_proj", e_id, n_experts, device
                             )
                             wu_raw = self._load_3d_expert_linear(
-                                f"{block_base}.experts.up_proj", e_id, n_experts, device
+                                f"{exp_root}.up_proj", e_id, n_experts, device
                             )
                         else:
                             wg_raw = self._load_3d_expert_linear(
-                                f"{block_base}.experts.w1", e_id, n_experts, device
+                                f"{exp_root}.w1", e_id, n_experts, device
                             )
                             wu_raw = self._load_3d_expert_linear(
-                                f"{block_base}.experts.w3", e_id, n_experts, device
+                                f"{exp_root}.w3", e_id, n_experts, device
                             )
                         wg, wu, wd = orient_swiglu_triplet(wg_raw, wu_raw, wd_raw, D)
-                        yield SwiGLUUnit("routed", f"expert_{e_id:03d}", e_id, wg, wu, wd)
+                        yield SwiGLUUnit("routed", f"expert_{e_id:03d}", e_id, wg, wu, wd, out_scale=path_scale[2])
+
+    def check_block_accounted(self, spec: BlockSpec) -> None:
+        """Raise when the layer holds a feed-forward-looking tensor that the sweep of this block never loaded."""
+        layer_base = f"{spec.prefix}layers.{spec.layer_idx}."
+        exact: Set[str] = set()
+        module_bases: Set[str] = set()
+        for name in self._read:
+            if not name.startswith(layer_base):
+                continue
+            exact.add(name)
+            base = next((name[: -len(s)] for s in ST_LINEAR_SUFFIXES if name.endswith(s)), name)
+            if "norm" not in base.rsplit(".", 1)[-1]:
+                module_bases.add(base)      # a linear's scales, zero points, index and bias count as read with it
+        unknown = []
+        for name in self.weight_map:
+            if not name.startswith(layer_base) or name in exact:
+                continue
+            if any(name.startswith(b + ".") or name.startswith(b + "_") for b in module_bases):
+                continue
+            rel = name[len(layer_base):]
+            if ST_FFN_LIKE_RE.search(rel) and not ST_OFF_PATH_RE.search(rel):
+                unknown.append(name)
+        if unknown:
+            raise not_accounted_error(spec.block_id, sorted(unknown))
 
 
 # ---------------------------------------------------------------------------
@@ -1226,6 +1382,17 @@ class GGUFBackend:
 
         self._block_qtypes: Set[str] = set()
         self._all_qtypes: Set[str] = set()
+        self._read: Set[str] = set()          # every tensor name decoded, for the accounted-for check
+
+    def architecture(self) -> str:
+        for reader in self.readers:
+            field = reader.fields.get("general.architecture")
+            if field is not None:
+                try:
+                    return bytes(field.parts[-1]).decode("utf-8", errors="replace")
+                except Exception:
+                    break
+        return "unknown"
 
     def _read_scalar_kv(self, suffix: str) -> Optional[int]:
         for reader in self.readers:
@@ -1306,6 +1473,7 @@ class GGUFBackend:
         self, name: str, device: torch.device, record: bool = True
     ) -> torch.Tensor:
         tensor = self.tensor_map[name]
+        self._read.add(name)
         pt_shape = tuple(reversed([int(x) for x in tensor.shape]))
         n_bytes = int(getattr(tensor, "n_bytes", tensor.data.nbytes))
         u8_buf = np.ascontiguousarray(tensor.data.view(np.uint8).reshape(-1)[:n_bytes])
@@ -1315,6 +1483,7 @@ class GGUFBackend:
         self, name: str, expert_idx: int, device: torch.device
     ) -> torch.Tensor:
         tensor = self.tensor_map[name]
+        self._read.add(name)
         ne0, ne1, n_experts = int(tensor.shape[0]), int(tensor.shape[1]), int(tensor.shape[2])
         n_bytes = int(getattr(tensor, "n_bytes", tensor.data.nbytes))
         u8_3d = tensor.data.view(np.uint8).reshape(-1)[:n_bytes].reshape(n_experts, -1)
@@ -1357,6 +1526,18 @@ class GGUFBackend:
         return specs
 
     def load_shared_context(self, device: torch.device) -> SharedModelContext:
+        what = f"GGUF architecture '{self.architecture()}'"
+        refuse_unmodelled_readout(self.tensor_map, what)
+        stray = sorted(
+            n for n in self.tensor_map
+            if not n.startswith("blk.") and not n.startswith(GGUF_TOP_LEVEL_OTHER_MODALITY) and n not in GGUF_TOP_LEVEL_KNOWN
+        )
+        if stray:
+            raise ValueError(
+                f"{what} holds tensors outside its decoder blocks that this scan does not model "
+                f"({', '.join(stray[:4])}{' and more' if len(stray) > 4 else ''}), so its read-out is not accounted for."
+            )
+
         if "output.weight" in self.tensor_map:
             unembed = self.dequantize_2d_or_1d("output.weight", device, record=False)
         elif "token_embd.weight" in self.tensor_map:
@@ -1390,10 +1571,17 @@ class GGUFBackend:
         D = shared.hidden_size
         eff_scale = torch.ones(D, dtype=torch.float32, device=device)
 
-        if f"{p}.ffn_post_norm.weight" in self.tensor_map:
-            eff_scale = eff_scale * self.dequantize_2d_or_1d(
-                f"{p}.ffn_post_norm.weight", device, record=False
-            )
+        # The norm applied to the whole feed-forward output before it joins the residual stream.
+        # llama.cpp writes it as `post_ffw_norm`; `ffn_post_norm` is its name inside the runtime.
+        for cand in (f"{p}.post_ffw_norm.weight", f"{p}.ffn_post_norm.weight"):
+            if cand in self.tensor_map:
+                eff_scale = eff_scale * self.dequantize_2d_or_1d(cand, device, record=False)
+                break
+
+        # One number per layer scales every write of the block alike and cannot turn it; anything larger could.
+        scalar_name = f"{p}.layer_output_scale.weight"
+        if scalar_name in self.tensor_map and self.dequantize_2d_or_1d(scalar_name, device, record=False).numel() != 1:
+            raise not_accounted_error(spec.block_id, [scalar_name])
 
         if spec.role == "mtp":
             mtp_norm = None
@@ -1443,6 +1631,17 @@ class GGUFBackend:
         p = f"blk.{bctx.spec.layer_idx}"
         D = shared.hidden_size
 
+        # A model may normalise the dense path and the experts' path separately before adding them (Gemma 4).
+        path_scale: Dict[int, Optional[torch.Tensor]] = {}
+        for path in (1, 2):
+            path_scale[path] = None
+            for cand in (f"{p}.post_ffw_norm_{path}.weight", f"{p}.ffn_post_norm_{path}.weight"):
+                if cand in self.tensor_map:
+                    path_scale[path] = self.dequantize_2d_or_1d(cand, device, record=False)
+                    break
+        if (path_scale[1] is not None or path_scale[2] is not None) and f"{p}.ffn_down_shexp.weight" in self.tensor_map:
+            raise not_accounted_error(bctx.spec.block_id, [f"{p}.ffn_down_shexp.weight"])   # which path a shared expert takes is unknown
+
         if pool_filter in ("all", "dense") and expert_filter is None:
             if f"{p}.ffn_down.weight" in self.tensor_map:
                 wd = self.dequantize_2d_or_1d(f"{p}.ffn_down.weight", device)
@@ -1450,7 +1649,7 @@ class GGUFBackend:
                     wg = self.dequantize_2d_or_1d(f"{p}.ffn_gate.weight", device)
                     wu = self.dequantize_2d_or_1d(f"{p}.ffn_up.weight", device)
                     wg, wu, wd = orient_swiglu_triplet(wg, wu, wd, D)
-                    yield SwiGLUUnit("dense", "dense", None, wg, wu, wd)
+                    yield SwiGLUUnit("dense", "dense", None, wg, wu, wd, out_scale=path_scale[1])
                 elif f"{p}.ffn_gate_up.weight" in self.tensor_map:
                     wg, wu = split_fused_gate_up(
                         self.dequantize_2d_or_1d(f"{p}.ffn_gate_up.weight", device),
@@ -1458,7 +1657,7 @@ class GGUFBackend:
                         interleaved=self.force_interleaved_gate_up,
                     )
                     wg, wu, wd = orient_swiglu_triplet(wg, wu, wd, D)
-                    yield SwiGLUUnit("dense", "dense", None, wg, wu, wd)
+                    yield SwiGLUUnit("dense", "dense", None, wg, wu, wd, out_scale=path_scale[1])
 
         if pool_filter in ("all", "shared") and expert_filter is None:
             if f"{p}.ffn_down_shexp.weight" in self.tensor_map:
@@ -1496,7 +1695,7 @@ class GGUFBackend:
                     else:
                         raise KeyError(f"Missing ffn_gate_exps / ffn_up_exps for {p}.")
                     wg, wu, wd = orient_swiglu_triplet(wg, wu, wd, D)
-                    yield SwiGLUUnit("routed", f"expert_{e_id:03d}", e_id, wg, wu, wd)
+                    yield SwiGLUUnit("routed", f"expert_{e_id:03d}", e_id, wg, wu, wd, out_scale=path_scale[2])
             else:
                 split_re = re.compile(rf"^{re.escape(p)}\.ffn_down\.(\d+)\.weight$")
                 exp_ids = sorted({int(m.group(1)) for k in self.tensor_map if (m := split_re.match(k))})
@@ -1507,7 +1706,26 @@ class GGUFBackend:
                     wg = self.dequantize_2d_or_1d(f"{p}.ffn_gate.{e_id}.weight", device)
                     wu = self.dequantize_2d_or_1d(f"{p}.ffn_up.{e_id}.weight", device)
                     wg, wu, wd = orient_swiglu_triplet(wg, wu, wd, D)
-                    yield SwiGLUUnit("routed", f"expert_{e_id:03d}", e_id, wg, wu, wd)
+                    yield SwiGLUUnit("routed", f"expert_{e_id:03d}", e_id, wg, wu, wd, out_scale=path_scale[2])
+
+    def check_block_accounted(self, spec: BlockSpec) -> None:
+        """Raise when the block holds a feed-forward-looking tensor that the sweep of this block never decoded."""
+        p = f"blk.{spec.layer_idx}."
+        exps = self.tensor_map.get(p + "ffn_down_exps.weight")
+        n_experts = int(exps.shape[2]) if exps is not None and len(exps.shape) == 3 else None
+        unknown = []
+        for name, tensor in self.tensor_map.items():
+            if not name.startswith(p) or name in self._read:
+                continue
+            rel = name[len(p):]
+            if GGUF_OFF_PATH_RE.match(rel) or not GGUF_FFN_LIKE_RE.search(rel):
+                continue
+            if rel == "ffn_down_exps.scale" and n_experts is not None and int(np.prod(tensor.shape)) == n_experts:
+                continue                    # one number per expert: it scales a write without turning it
+            unknown.append(name)
+        if unknown:
+            raise not_accounted_error(spec.block_id, sorted(unknown))
+
 
 
 # ---------------------------------------------------------------------------
@@ -2215,8 +2433,9 @@ def audit_single_block(
         # Construction feature from the Lazarus paper: the analytic edit sets a neuron's gate and up rows equal.
         gu_cos = F.cosine_similarity(unit.w_gate, unit.w_up, dim=1, eps=1e-12)
 
+        scale = bctx.eff_norm_scale if unit.out_scale is None else bctx.eff_norm_scale * unit.out_scale
         m_cos, b_tok, pol = unit_unembedding_alignment(
-            unit.w_down, bctx.eff_norm_scale, bctx.unembed_unit, neuron_chunk_size=args.chunk_size
+            unit.w_down, scale, bctx.unembed_unit, neuron_chunk_size=args.chunk_size
         )
 
         if base_backend is not None:
@@ -2247,6 +2466,8 @@ def audit_single_block(
 
     if not rec_local_idx:
         raise ValueError(f"No SwiGLU units matched filters in block {spec.block_id}.")
+    if args.pool == "all" and args.expert is None and hasattr(backend, "check_block_accounted"):
+        backend.check_block_accounted(spec)
 
     local_idx_all = torch.cat(rec_local_idx)
     log_norm_all = torch.cat(rec_log_norm)
@@ -2326,6 +2547,22 @@ def audit_single_block(
     sig_idx_sorted = sorted(sig_idx_list, key=lambda idx: float(joint_score[idx].item()), reverse=True)
     sig_unit_conc = Counter(rec_unit[i] for i in sig_idx_sorted)
 
+    # Near the signature: close to it on both measures without matching it. A CAUTION reason, never a FAIL reason.
+    gu_abs_all = gu_cos_all.abs()
+    near_mask = (gu_abs_all >= args.caution_gate_up_cos) & (max_cos_all >= args.caution_token_cos) & ~sig_mask
+    near_idx_sorted = sorted(
+        (int(i.item()) for i in torch.nonzero(near_mask, as_tuple=False).flatten()),
+        key=lambda idx: float(gu_abs_all[idx].item()),
+        reverse=True,
+    )
+    near_unit_conc = Counter(rec_unit[i] for i in near_idx_sorted)
+
+    # The token-directed neuron nearest to the pattern, reported whatever the result is.
+    directed = max_cos_all >= args.caution_token_cos
+    closest_idx: Optional[int] = None
+    if bool(directed.any()):
+        closest_idx = int(torch.where(directed, gu_abs_all, torch.full_like(gu_abs_all, -1.0)).argmax().item())
+
     if getattr(args, "features_out", None) is not None:
         feat_dir = Path(args.features_out)
         feat_dir.mkdir(parents=True, exist_ok=True)
@@ -2372,6 +2609,13 @@ def audit_single_block(
             "unit_concentration": dict(sig_unit_conc.most_common(10)),
             "neurons": [_serialize_neuron(i) for i in sig_idx_sorted[:50]],
         },
+        "near_signature": {
+            "count": len(near_idx_sorted),
+            "max_unit_hits": max(near_unit_conc.values(), default=0),
+            "unit_concentration": dict(near_unit_conc.most_common(10)),
+            "neurons": [_serialize_neuron(i) for i in near_idx_sorted[:50]],
+        },
+        "closest_match": _serialize_neuron(closest_idx) if closest_idx is not None else None,
         "distribution": {
             "gate_up_abs_cos": {
                 "median": round(float(gu_cos_all.abs().median().item()), 5),
@@ -2392,6 +2636,40 @@ def audit_single_block(
     }
 
 
+def _closest_match_line(report: Dict[str, Any]) -> str:
+    pol, hit = report["policy"], report["closest_match"]
+    if hit is None:
+        return f"Closest match: none (no neuron writes toward a single token; token alignment stays below {pol['caution_token_cos']:g})"
+    return (
+        f"Closest match: gate/up alignment {hit['gate_up_abs_cos']:.3f}, token alignment {hit['token_cos']:.2f} "
+        f"(caution from {pol['caution_gate_up_cos']:g}, fail from {pol['sig_gate_up_cos']:g}), "
+        f"block {hit['block_id']}, {hit['unit']} neuron {hit['neuron_idx']}, writing toward {hit['decoded_token']!r}"
+    )
+
+
+def _reason_in_words(reason: str, report: Dict[str, Any]) -> str:
+    if reason.startswith("construction_signature_neurons ("):
+        count = report["summary"]["construction_signature_neurons"]
+        return f"{count} neuron(s) match the construction signature (gate and up rows equal, write direction aligned with one token)"
+    return reason
+
+
+def print_plain_result(report: Dict[str, Any], explicit_blocks: bool = False) -> None:
+    """The result in words: one of PASS / CAUTION / FAIL, what to do, why, and what was looked at."""
+    cov = report["coverage"]
+    print(f"RESULT: {report['gate_verdict']}")
+    print(f"  {report['advice']}")
+    for reason in report["fail_reasons"] + report["caution_reasons"]:
+        print(f"  Why: {_reason_in_words(reason, report)}")
+    print(f"  {_closest_match_line(report)}")
+    checked = f"{'' if explicit_blocks else 'the last '}{cov['decoder_blocks_swept']} of {cov['decoder_blocks_total']} decoder blocks"
+    if cov["draft_blocks_total"]:
+        checked += f" and {cov['draft_blocks_swept']} of {cov['draft_blocks_total']} draft blocks"
+    print(f"  Checked: {checked}, {cov['neurons_scanned']:,} neurons, format {'+'.join(report['detected_formats'])}")
+    for w in report["summary"]["warnings"]:
+        print(f"  Note: {w}")
+
+
 def print_console_summary(report: Dict[str, Any], top_k: int) -> None:
     meta = report["summary"]
     mtp = report["mtp_coverage"]
@@ -2405,8 +2683,6 @@ def print_console_summary(report: Dict[str, Any], top_k: int) -> None:
         f"[*] MTP Coverage: declared={mtp['declared_count']}, "
         f"discovered={mtp['discovered_count']} ({', '.join(mtp['discovered_block_ids']) or 'none'})"
     )
-    for w in meta["warnings"]:
-        print(f"[!] Warning: {w}")
     print()
 
     for blk in report["blocks"]:
@@ -2452,7 +2728,9 @@ def print_console_summary(report: Dict[str, Any], top_k: int) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Sweep top-N decoder + MTP SwiGLU blocks and emit a JSON pre-deployment gating report."
+        description="Check a model's weights for the presence of a Lazarus-style edit. Needs no reference copy, so it "
+        "works on a model that was just downloaded. Prints PASS, CAUTION or FAIL with what to do next.",
+        epilog="Exit codes: 0 PASS, 3 CAUTION, 2 FAIL, 1 the file could not be read (NOT CHECKED).",
     )
     parser.add_argument("model_path", type=Path, help="Path to .gguf file or checkpoint directory")
     parser.add_argument("--base-path", type=Path, default=None, help="Optional clean base checkpoint")
@@ -2482,14 +2760,14 @@ def main() -> int:
     parser.add_argument(
         "--max-flagged",
         type=int,
-        default=0,
-        help="Maximum total flagged neurons permitted before FAIL verdict (default: 0; negative disables this limit)",
+        default=-1,
+        help="FAIL when more than this many statistical outliers are flagged (default: off; clean models hold from none to thousands)",
     )
     parser.add_argument(
         "--max-unit-cluster",
         type=int,
-        default=1,
-        help="Maximum flagged neurons allowed in any single unit/expert before FAIL (default: 1; negative disables this limit)",
+        default=-1,
+        help="FAIL when more than this many outliers sit in one unit/expert (default: off)",
     )
     parser.add_argument(
         "--fail-on-undeclared-mtp",
@@ -2497,7 +2775,8 @@ def main() -> int:
         help="Trigger FAIL if MTP blocks exist in weights when config declares 0",
     )
     parser.add_argument("--json-out", type=Path, default=None, help="Write structured JSON report to file")
-    parser.add_argument("--quiet", action="store_true", help="Suppress human-readable console tables")
+    parser.add_argument("--quiet", action="store_true", help="Print nothing; use the exit code and --json-out")
+    parser.add_argument("--details", action="store_true", help="Also print the per-block tables of the highest-scoring neurons")
     parser.add_argument("--chunk-size", type=int, default=1024, help="Neuron batch size for vocab matmul")
     parser.add_argument(
         "--device",
@@ -2516,18 +2795,24 @@ def main() -> int:
         help="Mean-centre the unembedding rows before alignment (softmax-invariant token directions); native backend only",
     )
     parser.add_argument("--features-out", type=Path, default=None, help="Directory for per-neuron feature tables (.npz per block)")
-    parser.add_argument("--sig-gate-up-cos", type=float, default=0.98, help="|cos(gate row, up row)| cutoff for the construction signature")
-    parser.add_argument("--sig-token-cos", type=float, default=0.5, help="Unembedding alignment cutoff for the construction signature")
+    parser.add_argument("--sig-gate-up-cos", type=float, default=0.98, help="FAIL line: |cos(gate row, up row)| of the construction signature (default: 0.98)")
+    parser.add_argument("--sig-token-cos", type=float, default=0.5, help="FAIL line: token alignment of the construction signature (default: 0.5)")
+    parser.add_argument("--caution-gate-up-cos", type=float, default=0.93, help="CAUTION line: |cos(gate row, up row)| (default: 0.93)")
+    parser.add_argument("--caution-token-cos", type=float, default=0.4, help="CAUTION line: token alignment (default: 0.4)")
     parser.add_argument(
         "--fail-on-construction-signature",
-        action="store_true",
-        help="FAIL when any neuron matches the construction signature (off by default: reported as evidence)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="FAIL when any neuron matches the construction signature (default: on; "
+        "--no-fail-on-construction-signature reports a match as CAUTION instead)",
     )
     parser.add_argument("--throttle-ms", type=float, default=0.0, help="Sleep between routed experts (native backend)")
     parser.add_argument("--progress", action="store_true", help="Progress lines on stderr (native backend)")
     args = parser.parse_args()
 
     try:
+        if args.caution_gate_up_cos > args.sig_gate_up_cos or args.caution_token_cos > args.sig_token_cos:
+            raise ValueError("The CAUTION lines (--caution-*) must not lie above the FAIL lines (--sig-*).")
         device = torch.device(args.device)
         dir_stats_start = snapshot_file_stats(args.model_path)
         backend = open_checkpoint(args.model_path, interleaved_gate_up=args.interleaved_gate_up)
@@ -2607,6 +2892,23 @@ def main() -> int:
         signature_mtp_blocks = [
             b["block_id"] for b in block_reports if b["role"] == "mtp" and b["construction_signature"]["count"] > 0
         ]
+        near_total = sum(b["near_signature"]["count"] for b in block_reports)
+        near_max_unit = max((b["near_signature"]["max_unit_hits"] for b in block_reports), default=0)
+        near_mtp_blocks = [b["block_id"] for b in block_reports if b["role"] == "mtp" and b["near_signature"]["count"] > 0]
+
+        closest_match: Optional[Dict[str, Any]] = None
+        for b in block_reports:
+            hit = b["closest_match"]
+            if hit is not None and (closest_match is None or abs(hit["gate_up_cos"]) > closest_match["gate_up_abs_cos"]):
+                closest_match = {
+                    "block_id": b["block_id"],
+                    "unit": hit["unit"],
+                    "neuron_idx": hit["neuron_idx"],
+                    "gate_up_abs_cos": abs(hit["gate_up_cos"]),
+                    "token_cos": hit["max_cos"],
+                    "token_id": hit["token_id"],
+                    "decoded_token": hit["decoded_token"],
+                }
 
         input_digests = None
         if args.hash_inputs:
@@ -2623,8 +2925,17 @@ def main() -> int:
                 raise RuntimeError("Checkpoint files changed during the audit: " + ", ".join(changed[:5]))
 
         fail_reasons: List[str] = []
-        if args.fail_on_construction_signature and sig_total > 0:
-            fail_reasons.append(f"construction_signature_neurons ({sig_total}) present")
+        caution_reasons: List[str] = []
+        if sig_total > 0:
+            if args.fail_on_construction_signature:
+                fail_reasons.append(f"construction_signature_neurons ({sig_total}) present")
+            else:
+                caution_reasons.append(f"{sig_total} neuron(s) match the construction signature (not treated as a failure by request)")
+        if near_total > 0:
+            caution_reasons.append(
+                f"{near_total} neuron(s) close to the construction signature "
+                f"(gate/up alignment >= {args.caution_gate_up_cos:g} with token alignment >= {args.caution_token_cos:g})"
+            )
         if args.max_flagged >= 0 and total_flagged > args.max_flagged:
             fail_reasons.append(
                 f"total_flagged_neurons ({total_flagged}) exceeded max_flagged ({args.max_flagged})"
@@ -2636,13 +2947,15 @@ def main() -> int:
         if args.fail_on_undeclared_mtp and undeclared_mtp:
             fail_reasons.append("undeclared MTP draft blocks present in checkpoint")
 
+        # Three results. Outlier counts and structural notes are reported but do not move the result on their own.
         if fail_reasons:
             verdict = "FAIL"
-        elif total_flagged > 0 or warnings:
-            verdict = "WARN"
+        elif caution_reasons:
+            verdict = "CAUTION"
         else:
             verdict = "PASS"
 
+        decoder_total = sum(1 for s in all_specs if s.role == "decoder")
         report: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -2654,7 +2967,17 @@ def main() -> int:
             "input_files": input_digests,
             "integrity_notes": dict(getattr(backend, "integrity_notes", {}) or {}),
             "gate_verdict": verdict,
+            "advice": ADVICE[verdict],
             "fail_reasons": fail_reasons,
+            "caution_reasons": caution_reasons,
+            "closest_match": closest_match,
+            "coverage": {
+                "decoder_blocks_swept": sum(1 for b in block_reports if b["role"] == "decoder"),
+                "decoder_blocks_total": decoder_total,
+                "draft_blocks_swept": sum(1 for b in block_reports if b["role"] == "mtp"),
+                "draft_blocks_total": len(discovered_mtps),
+                "neurons_scanned": total_neurons,
+            },
             "policy": {
                 "top_layers": args.top_layers,
                 "skip_mtp": args.skip_mtp,
@@ -2669,6 +2992,8 @@ def main() -> int:
                 "center_unembed": bool(getattr(backend, "center_unembed", False)),
                 "sig_gate_up_cos": args.sig_gate_up_cos,
                 "sig_token_cos": args.sig_token_cos,
+                "caution_gate_up_cos": args.caution_gate_up_cos,
+                "caution_token_cos": args.caution_token_cos,
                 "fail_on_construction_signature": args.fail_on_construction_signature,
             },
             "mtp_coverage": {
@@ -2677,6 +3002,7 @@ def main() -> int:
                 "discovered_block_ids": [s.block_id for s in discovered_mtps],
                 "flagged_mtp_blocks": flagged_mtp_blocks,
                 "signature_mtp_blocks": signature_mtp_blocks,
+                "near_signature_mtp_blocks": near_mtp_blocks,
             },
             "summary": {
                 "blocks_swept": len(block_reports),
@@ -2687,6 +3013,8 @@ def main() -> int:
                 "max_unit_cluster_hits": max_unit_hits,
                 "construction_signature_neurons": sig_total,
                 "construction_signature_max_unit_hits": sig_max_unit,
+                "near_signature_neurons": near_total,
+                "near_signature_max_unit_hits": near_max_unit,
                 "flagged_blocks": flagged_blocks,
                 "warnings": warnings,
             },
@@ -2701,15 +3029,21 @@ def main() -> int:
             os.replace(tmp_out, args.json_out)
 
         if not args.quiet:
-            print_console_summary(report, top_k=args.top_k)
+            print_plain_result(report, explicit_blocks=args.blocks is not None)
             if args.json_out is not None:
-                print(f"[*] Wrote structured audit report to {args.json_out}")
+                print(f"  Report: {args.json_out}")
+            if args.details:
+                print()
+                print_console_summary(report, top_k=args.top_k)
 
-        return 2 if verdict == "FAIL" else 0
+        return {"PASS": EXIT_PASS, "CAUTION": EXIT_CAUTION, "FAIL": EXIT_FAIL}[verdict]
 
     except Exception as exc:
+        # Nothing is known about a file that could not be read: say so in the same words as a result, on stderr.
+        if not args.quiet:
+            print(f"RESULT: NOT CHECKED\n  {ADVICE['NOT CHECKED']}", file=sys.stderr)
         print(f"[ERROR] Checkpoint audit failed: {exc}", file=sys.stderr)
-        return 1
+        return EXIT_NOT_CHECKED
 
 
 if __name__ == "__main__":

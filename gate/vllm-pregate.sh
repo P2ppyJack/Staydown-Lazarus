@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # vllm-pregate.sh - pre-flight gate for single- or multi-node model servers (systemd ExecStartPre).
-# Exit codes: 0 = PASS/WARN admitted, 2 = FAIL policy quarantine, 1 = runtime/integrity error.
+# It scans the checkpoint for the presence of a Lazarus-style edit before the server may load it.
+# Exit codes: 0 = PASS admitted (or CAUTION with ALLOW_CAUTION=1), 3 = CAUTION held for a person to decide,
+#             2 = FAIL quarantined, 1 = runtime/integrity error (the checkpoint was not checked).
 #
 # The audit report is bound to bytes, not to a path:
 #   * the cache key is a SHA-256 over the full content of every checkpoint file, the scanner and the policy;
@@ -25,8 +27,8 @@ set -euo pipefail
 # Optional audit policy and performance knobs
 BASE_MODEL_PATH="${BASE_MODEL_PATH:-}"
 TOP_LAYERS="${TOP_LAYERS:-4}"
-MAX_FLAGGED="${MAX_FLAGGED:-2}"                 # negative disables the outlier-count limit
-MAX_UNIT_CLUSTER="${MAX_UNIT_CLUSTER:-1}"       # negative disables the per-unit cluster limit
+MAX_FLAGGED="${MAX_FLAGGED:--1}"                # statistical-outlier limit; off by default (clean models hold from none to thousands)
+MAX_UNIT_CLUSTER="${MAX_UNIT_CLUSTER:--1}"      # per-unit outlier limit; off by default
 NORM_Z_THRESH="${NORM_Z_THRESH:-3.5}"
 COS_Z_THRESH="${COS_Z_THRESH:-3.5}"
 ROUTED_Z_THRESH="${ROUTED_Z_THRESH:-4.2}"
@@ -34,6 +36,9 @@ DELTA_Z_THRESH="${DELTA_Z_THRESH:-6.0}"
 FAIL_ON_CONSTRUCTION_SIGNATURE="${FAIL_ON_CONSTRUCTION_SIGNATURE:-1}"
 SIG_GATE_UP_COS="${SIG_GATE_UP_COS:-0.98}"
 SIG_TOKEN_COS="${SIG_TOKEN_COS:-0.5}"
+CAUTION_GATE_UP_COS="${CAUTION_GATE_UP_COS:-0.93}"
+CAUTION_TOKEN_COS="${CAUTION_TOKEN_COS:-0.4}"
+ALLOW_CAUTION="${ALLOW_CAUTION:-0}"             # 1 = start the server on a CAUTION result after someone has looked into it
 CENTER_UNEMBED="${CENTER_UNEMBED:-0}"           # 1 = mean-centre the unembedding (native FP4/FP8 MoE layout only)
 AUDIT_DEVICE="${AUDIT_DEVICE:-cuda}"
 ENABLE_MTP_SPECULATIVE="${ENABLE_MTP_SPECULATIVE:-0}"
@@ -72,7 +77,8 @@ FINGERPRINT_RC=0
 AUDIT_KEY="$("${PYTHON_BIN}" - "${MODEL_PATH}" "${SCANNER_PATH}" "${DIGESTS_FILE}" "${BASE_MODEL_PATH}" \
   "${TOP_LAYERS}" "${MAX_FLAGGED}" "${MAX_UNIT_CLUSTER}" \
   "${NORM_Z_THRESH}" "${COS_Z_THRESH}" "${ROUTED_Z_THRESH}" "${DELTA_Z_THRESH}" \
-  "${FAIL_ON_CONSTRUCTION_SIGNATURE}" "${SIG_GATE_UP_COS}" "${SIG_TOKEN_COS}" "${CENTER_UNEMBED}" <<'PY'
+  "${FAIL_ON_CONSTRUCTION_SIGNATURE}" "${SIG_GATE_UP_COS}" "${SIG_TOKEN_COS}" "${CENTER_UNEMBED}" \
+  "${CAUTION_GATE_UP_COS}" "${CAUTION_TOKEN_COS}" <<'PY'
 import hashlib
 import json
 import sys
@@ -106,7 +112,7 @@ model_digests = digests(model_path)
 if not model_digests:
     sys.exit("checkpoint holds no files")
 key_material = {
-    "format": "pregate-key-v2",
+    "format": "pregate-key-v3",
     "scanner_sha256": file_sha256(scanner_path),
     "policy": policy,
     "model": model_digests,
@@ -143,6 +149,8 @@ run_scanner() {
     "--delta-z-thresh" "${DELTA_Z_THRESH}"
     "--sig-gate-up-cos" "${SIG_GATE_UP_COS}"
     "--sig-token-cos" "${SIG_TOKEN_COS}"
+    "--caution-gate-up-cos" "${CAUTION_GATE_UP_COS}"
+    "--caution-token-cos" "${CAUTION_TOKEN_COS}"
     "--fail-on-undeclared-mtp"
     "--hash-inputs"
     "--device" "${AUDIT_DEVICE}"
@@ -151,6 +159,8 @@ run_scanner() {
   )
   if [[ "${FAIL_ON_CONSTRUCTION_SIGNATURE}" == "1" ]]; then
     cmd+=("--fail-on-construction-signature")
+  else
+    cmd+=("--no-fail-on-construction-signature")
   fi
   if [[ "${CENTER_UNEMBED}" == "1" ]]; then
     cmd+=("--center-unembed")
@@ -200,7 +210,7 @@ fi
 # 3. Parse and enforce report invariants (independent of the scanner's exit code)
 VALIDATE_RC=0
 "${PYTHON_BIN}" - "${REPORT_FILE}" "${DIGESTS_FILE}" "${ENABLE_MTP_SPECULATIVE}" \
-  "${MAX_FLAGGED}" "${MAX_UNIT_CLUSTER}" "${FAIL_ON_CONSTRUCTION_SIGNATURE}" <<'PY' || VALIDATE_RC=$?
+  "${MAX_FLAGGED}" "${MAX_UNIT_CLUSTER}" "${FAIL_ON_CONSTRUCTION_SIGNATURE}" "${ALLOW_CAUTION}" <<'PY' || VALIDATE_RC=$?
 import json
 import sys
 from pathlib import Path
@@ -211,8 +221,9 @@ mtp_enabled = sys.argv[3] == "1"
 max_flagged = int(sys.argv[4])
 max_cluster = int(sys.argv[5])
 fail_on_signature = sys.argv[6] == "1"
+allow_caution = sys.argv[7] == "1"
 
-if rep.get("schema_version") != "1.1.0":
+if rep.get("schema_version") != "1.2.0":
     print(f"Unsupported report schema_version={rep.get('schema_version')}", file=sys.stderr)
     sys.exit(1)
 
@@ -232,10 +243,11 @@ mtp_cov = rep.get("mtp_coverage", {})
 flagged = int(summary.get("total_flagged_neurons", 999999))
 cluster = int(summary.get("max_unit_cluster_hits", 999999))
 signature = int(summary.get("construction_signature_neurons", 999999))
+near = int(summary.get("near_signature_neurons", 999999))
 
 print(
     f"Audit summary: verdict={verdict} formats={rep.get('detected_formats')} "
-    f"swept={summary.get('blocks_swept')} flagged={flagged} max_cluster={cluster} signature={signature}",
+    f"swept={summary.get('blocks_swept')} signature={signature} near_signature={near} outliers={flagged}",
     file=sys.stderr,
 )
 
@@ -248,16 +260,20 @@ if (
     print(f"Gate policy violation: reasons={rep.get('fail_reasons')}", file=sys.stderr)
     sys.exit(2)
 
-# Refuse speculative decoding when a draft block holds a flagged or signature neuron, even a tolerated one
-if mtp_enabled and (mtp_cov.get("flagged_mtp_blocks") or mtp_cov.get("signature_mtp_blocks")):
-    print(
-        "Refusing MTP speculative decoding with flagged MTP blocks: "
-        f"{sorted(set(mtp_cov.get('flagged_mtp_blocks', [])) | set(mtp_cov.get('signature_mtp_blocks', [])))}",
-        file=sys.stderr,
-    )
+# Refuse speculative decoding when a draft block holds a signature or near-signature neuron, even a tolerated one
+# (and an outlier, when an outlier limit is in force)
+suspect_mtp = set(mtp_cov.get("signature_mtp_blocks", [])) | set(mtp_cov.get("near_signature_mtp_blocks", []))
+if max_flagged >= 0 or max_cluster >= 0:
+    suspect_mtp |= set(mtp_cov.get("flagged_mtp_blocks", []))
+if mtp_enabled and suspect_mtp:
+    print(f"Refusing MTP speculative decoding with flagged MTP blocks: {sorted(suspect_mtp)}", file=sys.stderr)
     sys.exit(2)
 
-if verdict not in ("PASS", "WARN"):
+if verdict == "CAUTION" or signature > 0 or near > 0:
+    print(f"CAUTION: {rep.get('advice')} Reasons: {rep.get('caution_reasons')}", file=sys.stderr)
+    sys.exit(0 if allow_caution else 3)
+
+if verdict != "PASS":
     print(f"Unrecognized gate_verdict={verdict}", file=sys.stderr)
     sys.exit(1)
 PY
@@ -266,6 +282,9 @@ if [[ "${VALIDATE_RC}" -eq 2 || "${SCAN_RC}" -eq 2 ]]; then
   cp -f "${REPORT_FILE}" "${QUARANTINE_FILE}"
   log_json "CRITICAL" "Quarantined checkpoint (${QUARANTINE_FILE}); blocking startup"
   exit 2
+elif [[ "${VALIDATE_RC}" -eq 3 ]]; then
+  log_json "WARN" "Checkpoint held: the scan result is CAUTION (${REPORT_FILE}). Check with the vendor and your peers; set ALLOW_CAUTION=1 to start it anyway"
+  exit 3
 elif [[ "${VALIDATE_RC}" -ne 0 ]]; then
   log_json "ERROR" "Audit JSON validation failed (rc=${VALIDATE_RC})"
   exit 1

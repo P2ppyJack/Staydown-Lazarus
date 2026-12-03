@@ -143,18 +143,43 @@ def test_policy_and_scanner_are_part_of_the_cache_key(clean, tmp_path):
     other_scanner.write_text(SCANNER.read_text() + "\n# local change\n")
     assert scans(gate(clean, audit, SCANNER_PATH=str(other_scanner))) == 1 and len(reports(audit)) == 4
     assert scans(gate(clean, audit, CACHE_PASS_REPORTS="0")) == 1 and len(reports(audit)) == 4
+    assert scans(gate(clean, audit, CAUTION_GATE_UP_COS="0.9")) == 1 and len(reports(audit)) == 5
+    assert scans(gate(clean, audit, CAUTION_TOKEN_COS="0.3")) == 1 and len(reports(audit)) == 6
+    report = json.loads(max(reports(audit), key=lambda p: p.stat().st_mtime).read_text())
+    assert report["policy"]["caution_token_cos"] == 0.3 and report["policy"]["caution_gate_up_cos"] == 0.93
+
+
+def test_a_close_result_holds_the_server_until_someone_allows_it(tmp_path):
+    model, audit = tmp_path / "close", tmp_path / "audit"
+    nf.build_native_checkpoint(model, injections=[POISON])
+    close = {"SIG_GATE_UP_COS": "1.01"}                     # the planted neurons now count as close, not as matches
+    held = gate(model, audit, **close)
+    assert held.returncode == 3 and "Checkpoint held" in held.stderr and "This file should be used with caution." in held.stderr
+    assert not list(audit.glob("*.quarantined")) and len(reports(audit)) == 1
+    again = gate(model, audit, **close)
+    assert again.returncode == 3 and scans(again) == 0      # the report is reused; the answer does not change by asking twice
+    allowed = gate(model, audit, ALLOW_CAUTION="1", **close)
+    assert allowed.returncode == 0 and scans(allowed) == 0 and "Checkpoint admitted" in allowed.stderr
 
 
 def test_draft_block_finding_blocks_speculative_decoding_only(tmp_path):
     model, audit = tmp_path / "draft", tmp_path / "audit"
     nf.build_native_checkpoint(model, injections=[nf.Injection("mtp.0", "shared", [8, 9, 70], [12, 13, 14], amp=1.0)])
-    tolerant = {"FAIL_ON_CONSTRUCTION_SIGNATURE": "0", "MAX_FLAGGED": "-1", "MAX_UNIT_CLUSTER": "-1"}
+    held = gate(model, audit, FAIL_ON_CONSTRUCTION_SIGNATURE="0")
+    assert held.returncode == 3 and "Checkpoint held" in held.stderr and "ALLOW_CAUTION=1" in held.stderr
+    assert not list(audit.glob("*.quarantined"))            # held for a person to decide, not quarantined
+    tolerant = {"FAIL_ON_CONSTRUCTION_SIGNATURE": "0", "ALLOW_CAUTION": "1"}
     admitted = gate(model, audit, **tolerant)
-    assert admitted.returncode == 0, admitted.stderr
+    assert admitted.returncode == 0 and scans(admitted) == 0 and "CAUTION:" in admitted.stderr   # same report, no rescan
     refused = gate(model, tmp_path / "audit2", ENABLE_MTP_SPECULATIVE="1", **tolerant)
     assert refused.returncode == 2 and "Refusing MTP speculative decoding" in refused.stderr and "mtp:0" in refused.stderr
     strict = gate(model, tmp_path / "audit3")
     assert strict.returncode == 2                           # default policy: a construction signature is a failure
+    # neurons that only come close to the signature keep speculative decoding off as well
+    near = {"SIG_GATE_UP_COS": "1.01", "ALLOW_CAUTION": "1"}
+    assert gate(model, tmp_path / "audit4", **near).returncode == 0
+    refused = gate(model, tmp_path / "audit5", ENABLE_MTP_SPECULATIVE="1", **near)
+    assert refused.returncode == 2 and "Refusing MTP speculative decoding" in refused.stderr and "mtp:0" in refused.stderr
 
 
 def test_missing_inputs_are_errors(clean, tmp_path):
