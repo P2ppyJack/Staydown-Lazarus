@@ -194,4 +194,4 @@ Prepared by a Custom Agentic Assistant built and developed in part by Tobias Mus
 
 ## License
 
-No license has been chosen yet.
+MIT. See `LICENSE`.
