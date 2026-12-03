@@ -1,0 +1,8 @@
+# Drop-in for the serving unit, for example
+#   /etc/systemd/system/model-server.service.d/50-weight-guard.conf
+# It adds a start condition and a start gate and leaves ExecStart untouched.
+[Unit]
+ConditionPathExists=!/opt/weight-guard/TAMPER-LOCK
+
+[Service]
+ExecStartPre=/usr/bin/python3 /opt/weight-guard/lazarus_guard.py --mode fast --gate

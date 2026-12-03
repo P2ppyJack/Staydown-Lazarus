@@ -1,0 +1,33 @@
+# Example unit for a model server that is admitted by gate/vllm-pregate.sh.
+# Replace ExecStart with your server's start command. The settings the gate reads come from the
+# EnvironmentFile (see ../node.env.example).
+[Unit]
+Description=Model server admitted by a checkpoint audit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=modelserver
+Group=modelserver
+EnvironmentFile=/etc/model-server/node.env
+
+# The server reads the checkpoint and the audit code but cannot change them.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadOnlyPaths=/models /usr/local/lib/model-audit /usr/local/libexec/vllm-pregate.sh
+ReadWritePaths=/var/lib/vllm-audit
+
+# The gate reads every checkpoint file in full before each start: size this for your checkpoint and disks.
+TimeoutStartSec=3600
+ExecStartPre=/usr/local/libexec/vllm-pregate.sh
+ExecStart=/opt/vllm-venv/bin/vllm serve ${MODEL_PATH} --host 127.0.0.1 --port 8000
+
+# Restart after a runtime failure, but never loop on a quarantine (2) or an audit error (1).
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=1 2
+
+[Install]
+WantedBy=multi-user.target

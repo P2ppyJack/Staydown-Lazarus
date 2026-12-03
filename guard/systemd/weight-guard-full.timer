@@ -1,0 +1,10 @@
+[Unit]
+Description=Weight guard: nightly SHA-256 of every shard
+
+[Timer]
+OnCalendar=*-*-* 04:10:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

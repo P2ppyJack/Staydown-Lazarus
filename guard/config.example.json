@@ -1,0 +1,45 @@
+{
+ "verify": {
+  "root": "/opt/weight-guard",
+  "model_dir": "/models/checkpoint",
+  "manifest": "/opt/weight-guard/manifest.json",
+  "loader_dir": "",
+  "image_tag": "",
+  "docker_cmd": "sudo -n docker",
+  "runtime_shards": "model-00047-of-00048.safetensors,model-00048-of-00048.safetensors",
+  "rate_mb": 700
+ },
+ "guard": {
+  "root": "/opt/weight-guard",
+  "label": "Model",
+  "unit": "model-server.service",
+  "container": "",
+  "readiness_url": "http://127.0.0.1:8000/v1/models",
+  "ssh_cmd": "ssh -o BatchMode=yes",
+  "sudo_cmd": "sudo -n",
+  "docker_cmd": "sudo -n docker",
+  "remote_python": "python3",
+  "verifier": "",
+  "nodes": [
+   "node-1.example",
+   "node-2.example"
+  ],
+  "node_labels": {
+   "node-1.example": "node-1",
+   "node-2.example": "node-2"
+  },
+  "timeouts": {
+   "fast": 900,
+   "runtime": 1500,
+   "full": 2400
+  },
+  "lock_wait": {
+   "fast": 60,
+   "runtime": 2000,
+   "full": 2000,
+   "gate": 45
+  },
+  "audit_receipt": "",
+  "manifest": ""
+ }
+}

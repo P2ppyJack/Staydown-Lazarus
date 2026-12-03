@@ -1,0 +1,15 @@
+# Example. The account needs passwordless sudo for `systemctl stop <serving unit>`
+# (and for docker, if container checks are configured) and ssh access to every serving node.
+[Unit]
+Description=Weight guard (runtime): SHA-256 of the shards named in runtime_shards
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=weightguard
+Group=weightguard
+Nice=19
+IOSchedulingClass=idle
+WorkingDirectory=/opt/weight-guard
+ExecStart=/usr/bin/python3 /opt/weight-guard/lazarus_guard.py --mode runtime
+TimeoutStartSec=3000
