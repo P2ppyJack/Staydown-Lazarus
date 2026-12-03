@@ -93,6 +93,10 @@ Measured on 3 December 2026 with the checks as they are in this commit.
   direction aimed through the normalisation weights that follow the feed-forward block. All
   24 were reported on each file. Neurons inside routed experts were planted in generated
   fixtures only.
+- **Two formats of the same model.** For two Gemma 4 models, one of them a mixture of
+  experts, hash-verified safetensors files from the Hub and a Q8_0 GGUF conversion were both
+  scanned. Both formats named the same neuron as the closest match, with gate/up alignment
+  and token alignment agreeing to within 0.001.
 - **Test fixtures.** Small generated checkpoints in every supported layout with neurons at
   chosen alignments, on both sides of both lines.
 
@@ -119,8 +123,8 @@ That is what CAUTION is for: it asks a person to check, it does not call the mod
   are refused by design: they combine several residual streams before the output head.
 - **Token alignment for the Gemma family rests on reading two runtimes.** The scanner
   applies the normalisation weights that llama.cpp and transformers apply after the
-  feed-forward block, as read from their source. This was not confirmed by running an edited
-  Gemma model.
+  feed-forward block, as read from their source. Its two readers agree with each other on
+  real files, as noted above. This was not confirmed by running an edited Gemma model.
 - **It does not watch what a model does.** Limiting what an agent's tools are allowed to do,
   and reviewing tool calls, remain necessary.
 
