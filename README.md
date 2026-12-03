@@ -47,7 +47,7 @@ gate/      vllm-pregate.sh     ExecStartPre wrapper around the scanner
            node.env.example, systemd/ example
 tools/     make_manifest.py    build a manifest from the Hugging Face Hub
            fetch_verified.py   copy files off a serving node and verify them while copying
-tests/     five suites plus fixtures; no GPU, root, docker, systemd or network needed
+tests/     six suites plus fixtures; no GPU, root, docker, systemd or network needed
 ```
 
 ## Hash guard
@@ -140,11 +140,48 @@ Two kinds of finding, with different weight:
 `--hash-inputs` writes the SHA-256 of every file the scanner read, and of the scanner
 itself, into the report, so a verdict is tied to bytes rather than to a path.
 
-Formats. The suites here exercise FP8 block-scaled, NVFP4 and GGUF checkpoints and the
-packed 4-bit plus 8-bit-exponent mixture-of-experts layout stored as `layers.N.ffn.*` and
-`mtp.N.ffn.*`. The readers for generic MXFP4, AWQ, GPTQ and EXL2 checkpoints and the
-console table are present but no test here enters them; treat results from those paths as
-unverified.
+Formats. The suites here exercise FP8 block-scaled, NVFP4, GGUF, MXFP4, AWQ, GPTQ and EXL2
+checkpoints and the packed 4-bit plus 8-bit-exponent mixture-of-experts layout stored as
+`layers.N.ffn.*` and `mtp.N.ffn.*`. What the last four are checked against differs:
+
+| Layout | Checked against |
+|---|---|
+| AWQ (GEMM, 4-bit) | tensors packed and decoded by AutoAWQ 0.2.9, bit for bit |
+| GPTQ bit stream at 2, 3, 4 and 8 bits, zero point stored minus one (`gptq`) | tensors packed and decoded by AutoGPTQ 0.7.1, bit for bit |
+| GPTQ bit planes at 2 to 8 bits (`gptq_p`) | tensors packed and unpacked by GPTQModel 7.14.0, bit for bit |
+| GPTQ bit stream with the zero point stored as is (`gptq_v2`) | at 2, 4 and 8 bits the words equal the plane layout above; at 3 bits only this repository's own packer |
+| MXFP4 `blocks` and `scales` | values decoded by the gpt-oss 0.0.9 loader, bit for bit |
+| MXFP4 `weight_packed` and `weight_scale` | this repository's own packer only |
+| EXL2 | hand-computed words and this repository's own packer. ExLlamaV2 packs and decodes on a GPU only, so no tensor from its own code is in the suite |
+
+`tests/data/upstream_vectors.json` holds those tensors and names the archive, file and
+function each came from; `tests/data/make_upstream_vectors.py --check` rebuilds them from the
+pinned archives.
+
+Outside the suite, the AWQ, GPTQ and EXL2 readers were run once on the published files of one
+small model and compared with its unquantised weights, for one block. GPTQ and EXL2 decoded
+to within 10% to 13% of the weight norm. With the other zero-point rule, without the group
+index, or with the stored order of the inputs left in place, the same files gave 26% to 141%.
+AWQ rescales each neuron before quantising: it multiplies the neuron's down column by a
+factor and divides its up row by the same factor, here between about 0.3 and 3.5. Its up and
+down matrices therefore differ from the originals by design. The gate matrix was within about
+12%, and the up rows and down columns point the same way as the originals (median cosine
+0.99, lowest 0.97). The norm-based scores of an AWQ checkpoint are computed on the rescaled
+neurons; the cosines are not affected.
+
+Behaviour to know about:
+
+- AWQ: only the GEMM layout at 4 bits. The group size comes from the tensor shapes.
+- GPTQ: the layout label is read from `checkpoint_format`, then `format`; without either the
+  zero point is taken as stored minus one. Per-module `dynamic` rules follow GPTQModel: an
+  optional `+:` or `-:` prefix, matched from the start of the module name, first match
+  decides. A checkpoint without `g_idx` is read only if its group size produces exactly the
+  stored number of groups.
+- MXFP4: one scale per 32 inputs. A width that is not a multiple of 32 and the NaN scale code
+  are errors.
+- Not exercised by any test: integer `weight_packed` tensors (compressed-tensors
+  `pack-quantized`). That branch takes the bit width from a top-level `bits` setting and
+  ignores a stored zero point; treat its results as unverified.
 
 ## Start gate
 
@@ -176,6 +213,7 @@ python -m pytest tests
 | `test_guard.py` | verifier and orchestrator against a cluster of temporary directories, with stand-ins for ssh, sudo, systemctl, docker and curl |
 | `test_native_layout.py` | decoding against independently written quantisers, verdicts, input binding, malformed files |
 | `test_gate_moe_swiglu.py` | FP8, NVFP4 and GGUF fixtures with injected neurons, base comparison, draft blocks |
+| `test_quant_readers.py` | AWQ, GPTQ, EXL2 and MXFP4 readers against tensors from the tools that define those layouts, hand-computed words and whole checkpoints with injected neurons; per-module settings; the console table |
 | `test_pregate.py` | admission, quarantine, in-place edits, relocated checkpoints, forged reports |
 | `test_tools.py` | manifest builder against a local stand-in for the Hub API; verified fetch against a stand-in ssh |
 

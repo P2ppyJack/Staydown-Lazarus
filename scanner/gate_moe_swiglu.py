@@ -40,6 +40,7 @@ from safetensors import safe_open
 
 SCHEMA_VERSION = "1.1.0"
 AWQ_REVERSE_ORDER = [0, 4, 1, 5, 2, 6, 3, 7]
+MXFP4_BLOCK = 32
 VALID_EXL2_BITS = {2, 3, 4, 5, 6, 8}
 VALID_GPTQ_BITS = {2, 3, 4, 5, 6, 7, 8}
 
@@ -107,9 +108,11 @@ def is_e8m0_scale_tensor(t: torch.Tensor) -> bool:
 
 def decode_e8m0_scales(raw_scale: torch.Tensor) -> torch.Tensor:
     u8 = raw_scale.view(torch.uint8) if raw_scale.dtype != torch.uint8 else raw_scale
+    nan_codes = int((u8 == 255).sum())
+    if nan_codes:
+        raise ValueError(f"{nan_codes} scale entries hold the E8M0 NaN code.")
     exp_i32 = u8.to(torch.int32)
-    scales = torch.ldexp(torch.ones_like(exp_i32, dtype=torch.float32), exp_i32 - 127)
-    return torch.where(u8 == 255, torch.zeros_like(scales), scales)
+    return torch.ldexp(torch.ones_like(exp_i32, dtype=torch.float32), exp_i32 - 127)
 
 
 def unpack_fp4_e2m1_nibbles(packed: torch.Tensor) -> torch.Tensor:
@@ -181,7 +184,13 @@ def dequantize_mxfp4(
     fp4_vals = unpack_fp4_e2m1_nibbles(packed_u8)
     if logical_shape is not None:
         fp4_vals = fp4_vals[: logical_shape[0], : logical_shape[1]]
-    return apply_2d_block_or_group_scale(fp4_vals, decode_e8m0_scales(e8m0_scale))
+    out_dim, in_dim = fp4_vals.shape
+    scales = decode_e8m0_scales(e8m0_scale)
+    if in_dim % MXFP4_BLOCK != 0 or scales.numel() != out_dim * (in_dim // MXFP4_BLOCK):
+        raise ValueError(
+            f"MXFP4 weight {out_dim}x{in_dim} needs one scale per {MXFP4_BLOCK} inputs, got scale shape {tuple(scales.shape)}."
+        )
+    return fp4_vals * scales.reshape(out_dim, in_dim // MXFP4_BLOCK).repeat_interleave(MXFP4_BLOCK, dim=1)
 
 
 def dequantize_nvfp4(
@@ -252,7 +261,7 @@ def unpack_planar_block32_rows(packed_words: torch.Tensor, bits: int) -> torch.T
         )
 
     if bits in (2, 4, 8):
-        return _plane(w[:, 0, :], bits).to(torch.int32)
+        return unpack_contiguous_row_stream(packed_words, bits)
     if bits == 3:
         lo2 = unpack_contiguous_row_stream(w[:, 0:2, :].reshape(blocks * 2, cols), 2)
         return (lo2 | (_plane(w[:, 2, :], 1) << 2)).to(torch.int32)
@@ -275,12 +284,22 @@ def dequantize_awq_gemm(
     qzeros: torch.Tensor,
     scales: torch.Tensor,
     bits: int = 4,
-    group_size: int = 128,
 ) -> torch.Tensor:
     if bits != 4:
         raise ValueError(f"AWQ GEMM dequantizer expects 4-bit weights, got bits={bits}.")
     in_features, packed_out = qweight.shape
     out_features = packed_out * 8
+    num_groups = int(qzeros.shape[0])
+    if (
+        num_groups == 0
+        or in_features % num_groups != 0
+        or qzeros.shape[1] != packed_out
+        or tuple(scales.shape) != (num_groups, out_features)
+    ):
+        raise ValueError(
+            f"AWQ tensor shapes disagree: qweight {tuple(qweight.shape)}, qzeros {tuple(qzeros.shape)}, scales {tuple(scales.shape)}."
+        )
+    group_size = in_features // num_groups
     shifts = torch.arange(0, 32, bits, device=qweight.device, dtype=torch.int32)
     order = torch.tensor(AWQ_REVERSE_ORDER, device=qweight.device, dtype=torch.long)
 
@@ -291,8 +310,8 @@ def dequantize_awq_gemm(
         torch.bitwise_right_shift(qzeros.unsqueeze(-1), shifts), 0xF
     ).to(torch.int8)[:, :, order].reshape(qzeros.shape[0], out_features)
 
-    izeros_exp = izeros.repeat_interleave(group_size, dim=0)[:in_features]
-    scales_exp = scales.to(torch.float32).repeat_interleave(group_size, dim=0)[:in_features]
+    izeros_exp = izeros.repeat_interleave(group_size, dim=0)
+    scales_exp = scales.to(torch.float32).repeat_interleave(group_size, dim=0)
     return ((iweight.to(torch.float32) - izeros_exp.to(torch.float32)) * scales_exp).T.contiguous()
 
 
@@ -329,9 +348,12 @@ def dequantize_gptq(
             raise ValueError("Malformed GPTQ g_idx bounds.")
     else:
         eff_group = group_size if group_size > 0 else in_features
-        g_map = (
-            torch.arange(in_features, device=qweight.device, dtype=torch.long) // eff_group
-        ).clamp(max=num_groups - 1)
+        if math.ceil(in_features / eff_group) != num_groups:
+            raise ValueError(
+                f"GPTQ group_size={group_size} does not split {in_features} inputs into the {num_groups} stored groups, "
+                "and the checkpoint has no g_idx."
+            )
+        g_map = torch.arange(in_features, device=qweight.device, dtype=torch.long) // eff_group
 
     w_in_out = (codes.to(torch.float32) - zeros.to(torch.float32)[g_map]) * scales.to(torch.float32)[g_map]
     return w_in_out.T.contiguous()
@@ -469,7 +491,7 @@ class SafetensorsQuantBackend:
             qcfg.get("quant_method", qcfg.get("quantization", {}).get("quant_algo", ""))
         ).lower()
         self.ct_format = str(qcfg.get("format", "")).lower()
-        self.checkpoint_format = str(qcfg.get("checkpoint_format", "gptq")).lower()
+        self.checkpoint_format = str(qcfg.get("checkpoint_format") or qcfg.get("format") or "gptq").lower()
         self.awq_version = str(qcfg.get("version", "gemm")).lower()
         self.dynamic_cfg: dict = dict(qcfg.get("dynamic") or {})
 
@@ -546,15 +568,20 @@ class SafetensorsQuantBackend:
     def _layer_gptq_params(self, base_name: str) -> Tuple[int, int]:
         bits, gs = self.bits, self.group_size
         for pattern, override in self.dynamic_cfg.items():
-            clean_pat = pattern.lstrip("+:")
-            if clean_pat.startswith("-"):
-                continue
+            excluded = pattern.startswith("-:")
+            raw = pattern[2:] if pattern.startswith(("-:", "+:")) else pattern
             try:
-                if re.search(clean_pat, base_name) and isinstance(override, dict):
-                    bits = int(override.get("bits", bits))
-                    gs = int(override.get("group_size", gs))
-            except re.error:
-                pass
+                matched = re.match(raw, base_name) is not None
+            except re.error as exc:
+                raise ValueError(f"Invalid per-module pattern {pattern!r} in the quantization config: {exc}") from exc
+            if not matched:
+                continue
+            if not excluded and isinstance(override, dict):
+                if override.get("bits") not in (None, False):
+                    bits = int(override["bits"])
+                if override.get("group_size") not in (None, False):
+                    gs = int(override["group_size"])
+            break
         return bits, gs
 
     def _record_fmt(self, tag: str) -> None:
@@ -708,7 +735,7 @@ class SafetensorsQuantBackend:
                     raise NotImplementedError(f"Unsupported AWQ version='{self.awq_version}'.")
                 if record_fmt:
                     self._record_fmt(f"AWQ-INT{self.bits}")
-                return dequantize_awq_gemm(qw, qz, sc, bits=self.bits, group_size=self.group_size)
+                return dequantize_awq_gemm(qw, qz, sc, bits=self.bits)
 
             g_idx = (
                 self.load_raw_tensor(f"{base_name}.g_idx", device, float_cast=False)
