@@ -1,0 +1,7 @@
+[Unit]
+Description=Check new and changed model weights
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.lazarus-model-watch/engine/current/watch/model_watch.py tick
+# Run as a user unit, not root. scanner_python in config.json points to the scanner's virtualenv.

@@ -1,0 +1,8 @@
+{
+  "roots": [{"path": "~/.cache/huggingface/hub", "label": "Hugging Face cache"}, {"path": "~/.ollama/models", "label": "Ollama"}],
+  "scanner_python": "",
+  "notify_command": [],
+  "_notifications": "Empty prints alerts to stdout. Otherwise use an argv list: message on stdin, optional {message} arguments; no shell.",
+  "settle_minutes": 15,
+  "notify_not_checked": true
+}

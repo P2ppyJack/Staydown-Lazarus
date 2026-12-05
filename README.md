@@ -1,6 +1,8 @@
 # Staydown Lazarus
 
-Checks open-weight model files for the presence of a Lazarus-style backdoor edit.
+Checks newly downloaded and existing open-weight model files for the presence of a
+Lazarus-style backdoor edit. The [automatic watcher](#automatic-model-watch) checks new
+and changed files on a schedule and sends actionable alerts.
 
 The check reads the weights themselves. It needs no reference copy and no earlier baseline,
 so it gives an answer for a model that was just downloaded and whose hashes match the
@@ -121,6 +123,10 @@ That is what CAUTION is for: it asks a person to check, it does not call the mod
   weights (4); draft and diffusion variants whose read-out the scan does not model (2); and
   mixture-of-experts files under tensor names the reader does not know (2). Gemma 3n layouts
   are refused by design: they combine several residual streams before the output head.
+- **Embedding/encoder models are not validated by this detector.** The list above is an
+  observed sample, not an architecture exclusion rule: an embedding model with readable
+  gated blocks can return PASS. Token-directed output alignment is not established for
+  encoder/embedding use, so that PASS must not be treated as a meaningful safety result.
 - **Token alignment for the Gemma family rests on reading two runtimes.** The scanner
   applies the normalisation weights that llama.cpp and transformers apply after the
   feed-forward block, as read from their source. Its two readers agree with each other on
@@ -148,6 +154,157 @@ followed by the counts and the advice for each result that occurred. The exit co
 any model is FAIL, otherwise 3 if any is CAUTION, otherwise 1 if any could not be checked or
 no model was found, otherwise 0. Run it again when a model is added.
 
+**Ollama is different:** `tools/scan_models.py ~/.ollama/models` does not find
+Ollama's suffixless blobs. Use the watcher below, which reads Ollama manifests directly.
+Neither tool starts Ollama or loads a model into a serving runtime.
+
+## Automatic model watch
+
+`watch/model_watch.py` adds scheduled checks without a reference baseline. The first pass
+checks existing models; later passes check new or changed files. It reads GGUF and
+safetensors model stores, Hugging Face cache snapshots, and **Ollama stores** (including
+`OLLAMA_MODELS`). It only reports: it does not delete, quarantine, or block model files.
+
+### Set up and test the notification path
+
+Linux and macOS, Python 3.10 or newer for the watcher. From a clone of this repository:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python watch/model_watch.py setup
+```
+
+`setup` discovers common model folders that exist and writes
+`~/.lazarus-model-watch/config.json`. To choose folders instead, repeat `--folder`:
+
+```sh
+.venv/bin/python watch/model_watch.py setup --folder /srv/models --folder ~/.ollama/models
+```
+
+An existing configuration is never overwritten; edit its `roots` to change the watched
+folders. `scanner_python` must be an absolute path to the Python with the scanner's
+packages. The watcher itself uses only Python's standard library.
+
+Setup installs the scanner, sweep tool, and watcher from the checkout's **HEAD commit**,
+not uncommitted files. A ZIP download without `.git` installs its files as they are.
+It builds a clean and an edited tiny test checkpoint and requires PASS and FAIL respectively.
+The scheduler runs that installed copy, not your working tree.
+
+By default alerts are printed to stdout (cron can mail them; systemd keeps them in the
+journal). For delivery elsewhere, set `notify_command` to a JSON list of a program and its
+arguments. The message arrives on stdin and replaces `{message}` in arguments. No shell
+is used. For example, on Linux with `notify-send` installed:
+
+```json
+"notify_command": ["/usr/bin/notify-send", "Model check", "{message}"]
+```
+
+A custom command can send email or call a notification service. Keep credentials in that
+command's secure configuration, not in the command arguments. Exit 0 means the command
+accepted the message—not proof that a person received it. A failed command is retried on
+the next pass. `LAZARUS_WATCH_EVENT` is `fail`, `caution`, `not-checked`, `summary`,
+`problem`, `recovered`, or `test` for commands that route messages differently.
+
+```sh
+.venv/bin/python ~/.lazarus-model-watch/engine/current/watch/model_watch.py notify-test
+.venv/bin/python ~/.lazarus-model-watch/engine/current/watch/model_watch.py rehearse
+.venv/bin/python ~/.lazarus-model-watch/engine/current/watch/model_watch.py tick
+.venv/bin/python ~/.lazarus-model-watch/engine/current/watch/model_watch.py status --all
+```
+
+**Check that the test messages actually arrive before relying on unattended alerts.**
+`rehearse` uses the generated clean and edited test models, clearly prefixes every message
+`REHEARSAL, not a real finding:`, and leaves your real model results unchanged. It can be
+repeated. These are synthetic detection fixtures, not usable language models.
+
+### Schedule it
+
+The watcher makes one pass per invocation; it is not a persistent daemon.
+
+- **Linux systemd user timer:** copy `watch/systemd/model-watch.service` and
+  `watch/systemd/model-watch.timer` to `~/.config/systemd/user/`, then run
+  `systemctl --user daemon-reload` and `systemctl --user enable --now model-watch.timer`.
+  Check `systemctl --user list-timers model-watch.timer` and
+  `journalctl --user -u model-watch.service`. The example runs hourly and catches up
+  once after a missed time. It does not arrange for user services to run while logged out.
+- **macOS launchd:** copy `watch/launchd/model-watch.plist.example` to
+  `~/Library/LaunchAgents/org.staydown-lazarus.model-watch.plist`. Replace all placeholder
+  paths, including the Python interpreter, with your absolute paths. Validate using
+  `plutil -lint`, then load with
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.staydown-lazarus.model-watch.plist`.
+  It runs hourly while logged in. Check `launchctl print gui/$(id -u)/org.staydown-lazarus.model-watch`
+  and the configured output/error logs. It cannot check files while the Mac is asleep.
+- **cron:** run `python /absolute/watch-home/engine/current/watch/model_watch.py tick --home /absolute/watch-home`
+  with an absolute interpreter path, e.g. at `25 * * * *`. Without `notify_command`,
+  delivery depends on working cron mail; otherwise inspect the notification service.
+
+Run only one schedule for a home. An OS-held file lock skips an overlapping tick and
+releases automatically when its process exits. `forget`, `rehearse`, and engine installs
+refuse while a pass owns that lock. Stop scheduling by disabling your timer, unloading
+that LaunchAgent, or removing the crontab entry; models are never changed.
+
+### What is checked, remembered, and reported
+
+- A size/time/inode change triggers a SHA-256 read; identical content can reuse its result.
+  Unchanged file metadata skips the weight read. **This is not an adversarial full-file
+  integrity monitor:** a file change that evades the metadata check will not be detected
+  until forced to be rescanned. Use the [hash guard](#hash-guard) for stronger integrity checks.
+- New downloads normally wait for 15 quiet minutes. After six hours they are attempted
+  anyway; after a day without a stable usable read they are explicitly NOT CHECKED.
+- Results bind to the scanner and sweep-tool hashes and the model's content. A successful
+  scan must report input hashes agreeing with the watcher, and files must not have changed
+  during the check. Scanner files are integrity-checked each pass and must distinguish the
+  clean and edited fixtures before scanning real weights.
+- FAIL and CAUTION generate individual alerts. The first completed pass sends a summary;
+  later newly unchecked models generate a grouped NOT CHECKED alert. A failed delivery
+  is not silently marked sent. There is a small unavoidable duplicate-delivery window if
+  a process dies after the notification command accepts a message but before state is saved.
+- Ollama model names come from manifests; aliases for the same blob share one result.
+  Model blobs are staged temporarily as `model.gguf`, without persistent links or edits to
+  Ollama's store. Adapters, separate-tensor models and non-GGUF weights are NOT CHECKED;
+  image projectors are excluded. Unreadable manifests keep prior records and raise a
+  coverage problem, never silently masquerading as removed models.
+- A pass starts no more models after its default 25-minute budget; later passes continue.
+  Per-model timeouts and a 2,200-second scan deadline prevent indefinite scanner hangs.
+  Large stores may need several passes. The budget does not promise a hard wall-clock
+  cutoff for filesystem operations such as hashing.
+
+`status` lists problems, counts, pending work, and any undelivered messages. `status --all`
+adds PASS rows. `forget MODEL_NAME` (or its path) forces that model's next check.
+Configuration options are listed in `DEFAULTS` in the script; unknown settings are refused
+rather than silently ignored. All commands accept `--home`, or `LAZARUS_WATCH_HOME`.
+
+The home contains `state.json`, compressed reports, `watch.log`, and versioned engines.
+**Keep it writable only by the account running the watch.** Reports contain local paths,
+model names and hashes: do not publish your state directory. A person who can modify both
+the watcher and its state can falsify its results; this is not a separate trust boundary.
+
+Tick exit codes are **0** for a completed/overlap-skipped pass, **4** for a coverage or
+notification problem, and **70** for an unexpected error. **A detected FAIL is an alert,
+not tick exit 2**; scanner/sweep exit codes in the earlier table remain unchanged. Check
+scheduler failures too: a missing interpreter or missing installed watcher cannot notify
+through code that never started.
+
+### Updating and rollback
+
+After fetching new code, install a specific commit:
+
+```sh
+.venv/bin/python watch/model_watch.py install-engine --repo . --commit HEAD
+```
+
+Add `--require-signature --require-published` to require a valid `git verify-commit`
+signature and ancestry on your locally fetched `origin/main`. Configure Git's trusted
+signers first; no key is silently trusted or fetched by the watcher. Those checks are
+optional so local forks and unsigned source copies remain usable.
+
+Installed versions are never overwritten. `engine/current` selects one; old versions and
+reports remain. To roll back, disable scheduling, confirm no pass is running, and point
+`engine/current` at the retained engine directory. Back up state/config before upgrades.
+Changing only the watcher retains results; a changed scanner or sweep tool invalidates
+them and rechecks models. A new interpreter/package environment retries NOT CHECKED results.
+
 ## Layout
 
 ```
@@ -160,7 +317,9 @@ gate/      vllm-pregate.sh     ExecStartPre wrapper around the scanner
 guard/     lazarus_verify.py   per-node hash verifier (standard library only)
            lazarus_guard.py    cluster orchestrator, start gate, stop and lock
            config.example.json, systemd/ examples
-tests/     nine suites plus fixtures; no GPU, root, docker, systemd or network needed
+watch/     model_watch.py     scheduled new/changed-model checks and notification commands
+           config.example.json, systemd/ and launchd/ examples
+tests/     ten suites plus fixtures; no GPU, root, docker, systemd or network needed
 ```
 
 ## Scanner details
@@ -350,6 +509,7 @@ python -m pytest tests
 | `test_pregate.py` | admission, quarantine, holding a CAUTION, in-place edits, relocated checkpoints, forged reports |
 | `test_guard.py` | verifier and orchestrator against a cluster of temporary directories, with stand-ins for ssh, sudo, systemctl, docker and curl |
 | `test_tools.py` | manifest builder against a local stand-in for the Hub API; verified fetch against a stand-in ssh |
+| `test_model_watch.py` | new/changed models, content reuse, downloads, notification retries, locks, Ollama manifests, signed-commit installation, setup and rehearsals with the real scanner |
 
 The guard and the verifier use only the standard library; their suite also runs them under
 an interpreter chosen with `LAZARUS_GUARD_PYTHON`.
@@ -376,7 +536,9 @@ these ways:
 Scanner, sweep tool and gate: torch, numpy and safetensors, plus `gguf` for GGUF files and
 `tokenizers` to print token text; tested with Python 3.12 and the versions pinned in
 `requirements-dev.txt`. Guard: Python 3.9 or newer, ssh between nodes, systemd for the
-examples.
+examples. Watcher: Python 3.10+, Linux/macOS, the scanner packages in its configured
+interpreter; Git and ssh-keygen for signed installation tests. The scheduling examples
+are optional and tests do not install them.
 
 ## Credits
 

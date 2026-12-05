@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>org.staydown-lazarus.model-watch</string>
+  <key>ProgramArguments</key><array>
+    <string>/ABSOLUTE/PATH/TO/python3</string>
+    <string>/Users/YOUR_USER/.lazarus-model-watch/engine/current/watch/model_watch.py</string>
+    <string>tick</string>
+  </array>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>StandardOutPath</key><string>/Users/YOUR_USER/.lazarus-model-watch/scheduler.stdout.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOUR_USER/.lazarus-model-watch/scheduler.stderr.log</string>
+</dict></plist>
